@@ -1,0 +1,82 @@
+LIBRARY yellowstone_pc
+EXPORTS
+    ; Ordinal #1 — Native PC Input entry
+    ys_pc_input_create                  @1
+
+    ; Public Native PC Engine C API
+    ys_pc_engine_init
+    ys_pc_engine_shutdown
+    ys_pc_query_gpu_info
+    ys_pc_query_vram_telemetry
+    ys_pc_trim_vram
+    ys_pc_window_create
+    ys_pc_present_clear_frame
+    ys_pc_discover_recomp_hooks
+    ys_pc_load_config
+    ys_pc_install_rage_hooks
+    ys_pc_query_rage_hook_stats
+    ys_pc_bridge_stats
+    ys_pc_input_poll
+    ys_pc_input_set_rumble
+    ys_pc_audio_start
+    ys_pc_audio_stop
+    ys_pc_audio_submit_pcm
+    ys_pc_audio_stats
+
+    ; Native PC Root Signature Serializer (strips console-only flags -> System32\d3d12.dll)
+    D3D12SerializeVersionedRootSignature = ys_gpu_serialize_versioned_root_signature
+
+    ; Unified native PC backend entry points
+    D3D12XboxCreateDevice
+    D3D12ConfigureVirtualMemoryX
+    DStorageGetFactory
+
+    XMemAlloc
+    XMemAllocDefault
+    XMemAllocatePhysicalPages
+    XMemFree
+    XMemFreeDefault
+    XMemFreePhysicalPages
+    XMemGetWorkingSetStatistics
+    XMemIsToolsMemAvailable
+    XMemMapPhysicalPages
+    XMemMapPhysicalPagesScatter
+    XMemTransferMemory
+    XMemVirtualAlloc
+    XMemVirtualQuery
+
+    XGSuggestSwizzleMode
+    XGCreateTextureComputer
+
+    XDspConnectWithMaximumStreamLimit
+    XDspDisconnect
+    XDspActivate
+    XDspDeactivate
+    XDspSubmitCommand
+
+    XApuConnect
+    XApuDisconnect
+    XApuEnqueueCommand
+    XApuDequeueResult
+    XApuGetResultCount
+
+    AcpHalCreate
+    AcpHalAllocateShapeContexts
+    AcpHalReleaseShapeContexts
+    ApuCreateHeap
+    ApuAlloc
+    ApuFree
+    ApuMapVirtualAddress
+    ApuMapApuAddress
+    ApuIsVirtualAddressValid
+    ApuHeapGetState
+
+    ; Native PC Standalone Platform Runtime (replaces dynamic xgameruntime.dll)
+    XGameRuntimeInitialize
+    XGameRuntimeUninitialize
+    InitializeApiImpl
+    InitializeApiImplEx
+    InitializeApiImplEx2
+    UninitializeApiImpl
+    QueryApiImpl
+    XErrorReport

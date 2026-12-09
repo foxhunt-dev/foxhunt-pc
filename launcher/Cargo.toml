@@ -1,0 +1,25 @@
+[package]
+name = "yellowstone-launcher"
+description = "Yellowstone Native PC Desktop Launcher, GPU Preset Manager & Offline Shader Precompiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "YellowstoneLauncher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
+egui = "0.31"
+rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+foxhunt-gpu = { workspace = true }
+foxhunt-game = { workspace = true }
+foxhunt-shader = { workspace = true }
+blake3 = { workspace = true }
+memchr = { workspace = true }
+walkdir = { workspace = true }

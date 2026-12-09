@@ -1,0 +1,26 @@
+[package]
+name = "yellowstone-gpu-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "yellowstone_gpu_bridge"
+crate-type = ["staticlib"]
+
+[dependencies]
+foxhunt-gpu = { path = "../gpu_engine" }
+foxhunt-formats = { path = "../crates/foxhunt-formats" }
+foxhunt-game = { path = "../crates/foxhunt-game" }
+foxhunt-loader = { path = "../crates/foxhunt-loader" }
+opus-pure = "0.2.4"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[features]
+diagnostics = []

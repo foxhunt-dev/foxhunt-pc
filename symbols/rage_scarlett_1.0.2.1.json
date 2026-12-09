@@ -1,0 +1,2169 @@
+{
+  "target": "game_scarlett_master.exe",
+  "build": "1.0.2.1",
+  "blake3": "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+  "source": "D:\\yellowstone\\foxhunt\\crates\\foxhunt-game\\src\\hooks.rs",
+  "detour_count": 89,
+  "global_count": 25,
+  "patch_count": 20,
+  "render_phase_count": 46,
+  "detours": [
+    {
+      "name": "heap_events.view_finish",
+      "subsystem": "heap_events",
+      "rva": "0x00031890",
+      "rva_int": 202896,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.set_b_sample",
+      "subsystem": "copy_back",
+      "rva": "0x00047640",
+      "rva_int": 292416,
+      "entry": [
+        65,
+        86,
+        86,
+        87,
+        85,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.kick",
+      "subsystem": "heap_events",
+      "rva": "0x00057300",
+      "rva_int": 357120,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.end_phase_submit",
+      "subsystem": "heap_events",
+      "rva": "0x00060780",
+      "rva_int": 395136,
+      "entry": [
+        86,
+        83,
+        72,
+        131,
+        236,
+        40
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "pieces.create",
+      "subsystem": "pieces",
+      "rva": "0x0006DC20",
+      "rva_int": 449568,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.kick_async",
+      "subsystem": "heap_events",
+      "rva": "0x00094460",
+      "rva_int": 607328,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "mip_counts.eligible",
+      "subsystem": "mip_counts",
+      "rva": "0x000FCF00",
+      "rva_int": 1036032,
+      "entry": [
+        86,
+        87,
+        129,
+        225,
+        255,
+        15,
+        0,
+        0
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "mip_counts.add_entry",
+      "subsystem": "mip_counts",
+      "rva": "0x000FCFB0",
+      "rva_int": 1036208,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "global_tables.binds[1]",
+      "subsystem": "global_tables",
+      "rva": "0x00102830",
+      "rva_int": 1058864,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "stream_pager.alloc_map",
+      "subsystem": "stream_pager",
+      "rva": "0x0014C640",
+      "rva_int": 1361472,
+      "entry": [
+        65,
+        86,
+        86,
+        87,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.discard_batch",
+      "subsystem": "heap_events",
+      "rva": "0x001F6130",
+      "rva_int": 2056496,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "wcheap.taken_rings[1]",
+      "subsystem": "wcheap",
+      "rva": "0x0022C990",
+      "rva_int": 2279824,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.enqueue_lists",
+      "subsystem": "heap_events",
+      "rva": "0x002A42D0",
+      "rva_int": 2769616,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "global_tables.binds[0]",
+      "subsystem": "global_tables",
+      "rva": "0x004D5880",
+      "rva_int": 5068928,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "settings.needs_update",
+      "subsystem": "settings",
+      "rva": "0x004F6C90",
+      "rva_int": 5205136,
+      "entry": [
+        139,
+        145,
+        64,
+        8,
+        0,
+        0,
+        176,
+        1
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.enqueue_batch",
+      "subsystem": "heap_events",
+      "rva": "0x00607530",
+      "rva_int": 6321456,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "pieces.uav_alias",
+      "subsystem": "pieces",
+      "rva": "0x006EB570",
+      "rva_int": 7255408,
+      "entry": [
+        65,
+        86,
+        86,
+        87,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "upscaler_mode.pick",
+      "subsystem": "upscaler_mode",
+      "rva": "0x007E93F0",
+      "rva_int": 8295408,
+      "entry": [
+        72,
+        131,
+        236,
+        40,
+        128,
+        61,
+        109,
+        240,
+        58,
+        7,
+        0
+      ],
+      "rip_relative": [
+        6
+      ]
+    },
+    {
+      "name": "ingame_tick",
+      "subsystem": "core",
+      "rva": "0x00812620",
+      "rva_int": 8463904,
+      "entry": [
+        86,
+        72,
+        131,
+        236,
+        48
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "first_person.select",
+      "subsystem": "first_person",
+      "rva": "0x008317A0",
+      "rva_int": 8591264,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86,
+        87,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.copy_from_texture",
+      "subsystem": "copy_back",
+      "rva": "0x00979650",
+      "rva_int": 9934416,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        48
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "stream_pager.readback_dest",
+      "subsystem": "stream_pager",
+      "rva": "0x009799E0",
+      "rva_int": 9935328,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86,
+        87,
+        85,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "streamed.vertex_copy_fills[0]",
+      "subsystem": "streamed",
+      "rva": "0x009B1CC0",
+      "rva_int": 10165440,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "bvh_free",
+      "subsystem": "core",
+      "rva": "0x00BFAFB0",
+      "rva_int": 12562352,
+      "entry": [
+        86,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "settings.update",
+      "subsystem": "settings",
+      "rva": "0x00CAB420",
+      "rva_int": 13284384,
+      "entry": [
+        86,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "wcheap.object_rings[0]",
+      "subsystem": "wcheap",
+      "rva": "0x00CBBFE0",
+      "rva_int": 13352928,
+      "entry": [
+        86,
+        87,
+        72,
+        131,
+        236,
+        88
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "wcheap.taken_rings[3]",
+      "subsystem": "wcheap",
+      "rva": "0x00CBC970",
+      "rva_int": 13355376,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        80
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "streamed.vertex_copy_fills[1]",
+      "subsystem": "streamed",
+      "rva": "0x00F833E0",
+      "rva_int": 16266208,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.set_a_sample",
+      "subsystem": "copy_back",
+      "rva": "0x0124E100",
+      "rva_int": 19194112,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.material_copy_param",
+      "subsystem": "heap_events",
+      "rva": "0x012808C0",
+      "rva_int": 19400896,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "wcheap.taken_rings[2]",
+      "subsystem": "wcheap",
+      "rva": "0x015E1170",
+      "rva_int": 22942064,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        96
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "speech.line_play",
+      "subsystem": "speech",
+      "rva": "0x01AA9BB0",
+      "rva_int": 27958192,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "settings.apply",
+      "subsystem": "settings",
+      "rva": "0x01D70C40",
+      "rva_int": 30870592,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84,
+        86,
+        87,
+        85,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "render_phases_create",
+      "subsystem": "core",
+      "rva": "0x01D87EF0",
+      "rva_int": 30965488,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86,
+        87
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "stream_pager.init",
+      "subsystem": "stream_pager",
+      "rva": "0x01E6C110",
+      "rva_int": 31899920,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.free_copy_dest",
+      "subsystem": "copy_back",
+      "rva": "0x01F79130",
+      "rva_int": 33001776,
+      "entry": [
+        86,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.view_init",
+      "subsystem": "copy_back",
+      "rva": "0x01FE2E30",
+      "rva_int": 33435184,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "rain_height_range.prepare",
+      "subsystem": "rain_height_range",
+      "rva": "0x0200E050",
+      "rva_int": 33611856,
+      "entry": [
+        86,
+        87,
+        72,
+        131,
+        236,
+        56
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "capacities.wc_heap_alloc",
+      "subsystem": "capacities",
+      "rva": "0x0221A620",
+      "rva_int": 35759648,
+      "entry": [
+        65,
+        86,
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        40
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "post_frame_token",
+      "subsystem": "core",
+      "rva": "0x024844D0",
+      "rva_int": 38290640,
+      "entry": [
+        72,
+        131,
+        236,
+        88,
+        72,
+        139,
+        5,
+        45,
+        158,
+        134,
+        4
+      ],
+      "rip_relative": [
+        7
+      ]
+    },
+    {
+      "name": "pieces.compute_root_view",
+      "subsystem": "pieces",
+      "rva": "0x0248FF90",
+      "rva_int": 38338448,
+      "entry": [
+        76,
+        139,
+        13,
+        41,
+        219,
+        152,
+        7
+      ],
+      "rip_relative": [
+        3
+      ]
+    },
+    {
+      "name": "wcheap.ring_fill",
+      "subsystem": "wcheap",
+      "rva": "0x024959D0",
+      "rva_int": 38361552,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.material_rebuild_textures",
+      "subsystem": "heap_events",
+      "rva": "0x0249A790",
+      "rva_int": 38381456,
+      "entry": [
+        85,
+        65,
+        87,
+        65,
+        86
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "upscaler_mode.reset_sizes",
+      "subsystem": "upscaler_mode",
+      "rva": "0x026192A0",
+      "rva_int": 39948960,
+      "entry": [
+        86,
+        72,
+        129,
+        236,
+        16,
+        2,
+        0,
+        0
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.flip",
+      "subsystem": "heap_events",
+      "rva": "0x026784B0",
+      "rva_int": 40338608,
+      "entry": [
+        15,
+        182,
+        5,
+        77,
+        94,
+        19,
+        5
+      ],
+      "rip_relative": [
+        3
+      ]
+    },
+    {
+      "name": "upscaler_mode.render_size",
+      "subsystem": "upscaler_mode",
+      "rva": "0x028EF680",
+      "rva_int": 42923648,
+      "entry": [
+        65,
+        86,
+        86,
+        87,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.target_create",
+      "subsystem": "copy_back",
+      "rva": "0x02913410",
+      "rva_int": 43070480,
+      "entry": [
+        86,
+        87,
+        72,
+        131,
+        236,
+        56
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.query_item_create",
+      "subsystem": "copy_back",
+      "rva": "0x029260E0",
+      "rva_int": 43147488,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        48
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "speech.prepare_sound",
+      "subsystem": "speech",
+      "rva": "0x02A9B810",
+      "rva_int": 44677136,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "speech.prepare_with_dsp",
+      "subsystem": "speech",
+      "rva": "0x02A9C100",
+      "rva_int": 44679424,
+      "entry": [
+        65,
+        86,
+        86,
+        87,
+        85,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "streamed.vertex_copy_fills[2]",
+      "subsystem": "streamed",
+      "rva": "0x03361680",
+      "rva_int": 53876352,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.drawpacket_build",
+      "subsystem": "heap_events",
+      "rva": "0x035A3B80",
+      "rva_int": 56245120,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "mip_counts.lower_caps",
+      "subsystem": "mip_counts",
+      "rva": "0x03E45000",
+      "rva_int": 65294336,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "render_phases.invoke",
+      "subsystem": "render_phases",
+      "rva": "0x043C3890",
+      "rva_int": 71055504,
+      "entry": [
+        139,
+        81,
+        24,
+        72,
+        139,
+        65,
+        8
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "descriptor_tables.fills[0]",
+      "subsystem": "descriptor_tables",
+      "rva": "0x04D9EFD0",
+      "rva_int": 81391568,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.material_bind",
+      "subsystem": "heap_events",
+      "rva": "0x04DA8BD0",
+      "rva_int": 81431504,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "mip_counts.set_band",
+      "subsystem": "mip_counts",
+      "rva": "0x04DAC230",
+      "rva_int": 81445424,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86,
+        87
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "mip_counts.release",
+      "subsystem": "mip_counts",
+      "rva": "0x04E3AF50",
+      "rva_int": 82030416,
+      "entry": [
+        86,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "mip_counts.expire",
+      "subsystem": "mip_counts",
+      "rva": "0x04E463F0",
+      "rva_int": 82076656,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.writeback",
+      "subsystem": "heap_events",
+      "rva": "0x04E4B670",
+      "rva_int": 82097776,
+      "entry": [
+        72,
+        141,
+        68,
+        10,
+        255
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "wcheap.unlock",
+      "subsystem": "wcheap",
+      "rva": "0x04E8ABE0",
+      "rva_int": 82357216,
+      "entry": [
+        73,
+        137,
+        200,
+        72,
+        139,
+        73,
+        16
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "pieces.bvh_geometry",
+      "subsystem": "pieces",
+      "rva": "0x04EE0430",
+      "rva_int": 82707504,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.hit_record",
+      "subsystem": "heap_events",
+      "rva": "0x04EE0570",
+      "rva_int": 82707824,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "descriptor_tables.fills[1]",
+      "subsystem": "descriptor_tables",
+      "rva": "0x04EEC8E0",
+      "rva_int": 82757856,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.record_rebuild",
+      "subsystem": "heap_events",
+      "rva": "0x04F3F640",
+      "rva_int": 83097152,
+      "entry": [
+        65,
+        86,
+        86,
+        87,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.views_setup",
+      "subsystem": "copy_back",
+      "rva": "0x04F41850",
+      "rva_int": 83105872,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86,
+        87,
+        85,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "stream_band",
+      "subsystem": "core",
+      "rva": "0x04F50520",
+      "rva_int": 83166496,
+      "entry": [
+        69,
+        133,
+        192,
+        116,
+        44
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.material_set_texture",
+      "subsystem": "heap_events",
+      "rva": "0x04F669B0",
+      "rva_int": 83257776,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "pieces.graphics_root_view",
+      "subsystem": "pieces",
+      "rva": "0x04F80240",
+      "rva_int": 83362368,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "streamed.release_map",
+      "subsystem": "streamed",
+      "rva": "0x04F8EA40",
+      "rva_int": 83421760,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        86,
+        87,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "streamed.release",
+      "subsystem": "streamed",
+      "rva": "0x04F8EB60",
+      "rva_int": 83422048,
+      "entry": [
+        72,
+        129,
+        236,
+        152,
+        0,
+        0,
+        0
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "stream_pager.free_map",
+      "subsystem": "stream_pager",
+      "rva": "0x04F8ED40",
+      "rva_int": 83422528,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.material_create",
+      "subsystem": "heap_events",
+      "rva": "0x04F966A0",
+      "rva_int": 83453600,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "heap_events.material_set_param",
+      "subsystem": "heap_events",
+      "rva": "0x04F96890",
+      "rva_int": 83454096,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "wcheap.buffer_release",
+      "subsystem": "wcheap",
+      "rva": "0x04FAFDB0",
+      "rva_int": 83557808,
+      "entry": [
+        86,
+        72,
+        131,
+        236,
+        64
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "wcheap.release",
+      "subsystem": "wcheap",
+      "rva": "0x04FAFE10",
+      "rva_int": 83557904,
+      "entry": [
+        86,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "view_pool_free",
+      "subsystem": "core",
+      "rva": "0x04FB0580",
+      "rva_int": 83559808,
+      "entry": [
+        72,
+        137,
+        200,
+        72,
+        43,
+        5,
+        94,
+        111,
+        99,
+        2
+      ],
+      "rip_relative": [
+        6
+      ]
+    },
+    {
+      "name": "stream_pager.span_encode",
+      "subsystem": "stream_pager",
+      "rva": "0x04FFD920",
+      "rva_int": 83876128,
+      "entry": [
+        65,
+        86,
+        86,
+        87,
+        83
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "streamed.place",
+      "subsystem": "streamed",
+      "rva": "0x050F75C0",
+      "rva_int": 84899264,
+      "entry": [
+        72,
+        139,
+        5,
+        249,
+        100,
+        210,
+        4
+      ],
+      "rip_relative": [
+        3
+      ]
+    },
+    {
+      "name": "wcheap.ring_lock",
+      "subsystem": "wcheap",
+      "rva": "0x05121550",
+      "rva_int": 85071184,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "pieces.lock",
+      "subsystem": "pieces",
+      "rva": "0x05121690",
+      "rva_int": 85071504,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "mip_counts.record_init",
+      "subsystem": "mip_counts",
+      "rva": "0x051AC1F0",
+      "rva_int": 85639664,
+      "entry": [
+        65,
+        86,
+        86,
+        87,
+        85
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.region_sample",
+      "subsystem": "copy_back",
+      "rva": "0x051DCFF0",
+      "rva_int": 85839856,
+      "entry": [
+        65,
+        87,
+        65,
+        86,
+        65,
+        85,
+        65,
+        84
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "video_planes.writeback",
+      "subsystem": "video_planes",
+      "rva": "0x0532F140",
+      "rva_int": 87224640,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "capacities.wc_heap_free",
+      "subsystem": "capacities",
+      "rva": "0x053EA000",
+      "rva_int": 87990272,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "bvh_alloc",
+      "subsystem": "core",
+      "rva": "0x056ABF90",
+      "rva_int": 90881936,
+      "entry": [
+        72,
+        131,
+        236,
+        40,
+        178,
+        1
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "audio_mix_unlock.no_output",
+      "subsystem": "audio_mix_unlock",
+      "rva": "0x05A65430",
+      "rva_int": 94786608,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        131,
+        236,
+        32
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "wcheap.taken_rings[0]",
+      "subsystem": "wcheap",
+      "rva": "0x05D158A0",
+      "rva_int": 97605792,
+      "entry": [
+        86,
+        87,
+        83,
+        72,
+        129,
+        236,
+        128,
+        0,
+        0,
+        0
+      ],
+      "rip_relative": []
+    },
+    {
+      "name": "copy_back.targets_a_clear",
+      "subsystem": "copy_back",
+      "rva": "0x05EBEA10",
+      "rva_int": 99346960,
+      "entry": [
+        72,
+        131,
+        236,
+        40,
+        72,
+        99,
+        5,
+        189,
+        87,
+        127,
+        1
+      ],
+      "rip_relative": []
+    }
+  ],
+  "globals": [
+    {
+      "name": "g_frame_viewports",
+      "subsystem": "viewports",
+      "rva": "0x061E0350",
+      "rva_int": 102630224
+    },
+    {
+      "name": "g_wc_heap_allocator",
+      "subsystem": "capacities",
+      "rva": "0x071C2808",
+      "rva_int": 119285768
+    },
+    {
+      "name": "g_device",
+      "subsystem": "pieces",
+      "rva": "0x075DF048",
+      "rva_int": 123596872
+    },
+    {
+      "name": "g_transient_pool_base",
+      "subsystem": "transient",
+      "rva": "0x075DF1B8",
+      "rva_int": 123597240
+    },
+    {
+      "name": "g_transient_page_count",
+      "subsystem": "transient",
+      "rva": "0x075DF1C8",
+      "rva_int": 123597256
+    },
+    {
+      "name": "g_transient_page_size",
+      "subsystem": "transient",
+      "rva": "0x075DF1CC",
+      "rva_int": 123597260
+    },
+    {
+      "name": "g_alias_page_table",
+      "subsystem": "capacities",
+      "rva": "0x075EAEE0",
+      "rva_int": 123645664
+    },
+    {
+      "name": "g_desc_global_tables",
+      "subsystem": "descriptor_tables",
+      "rva": "0x07650D90",
+      "rva_int": 124063120
+    },
+    {
+      "name": "g_desc_global_tables_made",
+      "subsystem": "descriptor_tables",
+      "rva": "0x0765118C",
+      "rva_int": 124064140
+    },
+    {
+      "name": "g_desc_global_table_written",
+      "subsystem": "global_tables",
+      "rva": "0x07651190",
+      "rva_int": 124064144
+    },
+    {
+      "name": "g_frameheap_buffers",
+      "subsystem": "frame_heaps",
+      "rva": "0x077AE1D0",
+      "rva_int": 125493712
+    },
+    {
+      "name": "g_frameheap_sizes",
+      "subsystem": "frame_heaps",
+      "rva": "0x077AE260",
+      "rva_int": 125493856
+    },
+    {
+      "name": "g_frameheap_counts",
+      "subsystem": "frame_heaps",
+      "rva": "0x077AE280",
+      "rva_int": 125493888
+    },
+    {
+      "name": "g_frameheap_base",
+      "subsystem": "frame_heaps",
+      "rva": "0x077AE310",
+      "rva_int": 125494032
+    },
+    {
+      "name": "g_frameheap_state",
+      "subsystem": "frame_heaps",
+      "rva": "0x077AE340",
+      "rva_int": 125494080
+    },
+    {
+      "name": "g_gpupool_base",
+      "subsystem": "frame_heaps",
+      "rva": "0x077AE390",
+      "rva_int": 125494160
+    },
+    {
+      "name": "g_gpupool_size",
+      "subsystem": "frame_heaps",
+      "rva": "0x077AE398",
+      "rva_int": 125494168
+    },
+    {
+      "name": "g_transient_pool_size",
+      "subsystem": "transient",
+      "rva": "0x077AE398",
+      "rva_int": 125494168
+    },
+    {
+      "name": "g_mem_bvh_alloc_fail",
+      "subsystem": "bvh",
+      "rva": "0x0840DB20",
+      "rva_int": 138468128
+    },
+    {
+      "name": "g_mem_bvh_arena",
+      "subsystem": "bvh",
+      "rva": "0x08420808",
+      "rva_int": 138545160
+    },
+    {
+      "name": "g_device_main",
+      "subsystem": "pieces",
+      "rva": "0x08759D00",
+      "rva_int": 141925632
+    },
+    {
+      "name": "g_stream_window_a",
+      "subsystem": "streamed",
+      "rva": "0x09E1DAC0",
+      "rva_int": 165796544
+    },
+    {
+      "name": "g_stream_window_size",
+      "subsystem": "streamed",
+      "rva": "0x09E1DAC8",
+      "rva_int": 165796552
+    },
+    {
+      "name": "g_stream_window_b",
+      "subsystem": "streamed",
+      "rva": "0x09E1DAD0",
+      "rva_int": 165796560
+    },
+    {
+      "name": "g_desc_view_index_base",
+      "subsystem": "materials",
+      "rva": "0x0A943AA8",
+      "rva_int": 177486504
+    }
+  ],
+  "patches": [
+    {
+      "name": "pieces.load[0]",
+      "subsystem": "pieces",
+      "rva": "0x00033EF9",
+      "rva_int": 212729,
+      "old": [
+        72,
+        139,
+        80,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        80,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "pieces.load[1]",
+      "subsystem": "pieces",
+      "rva": "0x0003433E",
+      "rva_int": 213822,
+      "old": [
+        73,
+        139,
+        81,
+        24
+      ],
+      "new": [
+        73,
+        139,
+        81,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "constant_alignment[2]",
+      "subsystem": "cbv_alignment",
+      "rva": "0x000378DD",
+      "rva_int": 227549,
+      "old": [
+        65,
+        184,
+        16,
+        0,
+        0,
+        0
+      ],
+      "new": [
+        65,
+        184,
+        0,
+        1,
+        0,
+        0
+      ],
+      "note": "PC D3D12 CBV alignment: 16B -> 256B"
+    },
+    {
+      "name": "constant_alignment[3]",
+      "subsystem": "cbv_alignment",
+      "rva": "0x0004C11D",
+      "rva_int": 311581,
+      "old": [
+        65,
+        184,
+        16,
+        0,
+        0,
+        0
+      ],
+      "new": [
+        65,
+        184,
+        0,
+        1,
+        0,
+        0
+      ],
+      "note": "PC D3D12 CBV alignment: 16B -> 256B"
+    },
+    {
+      "name": "pieces.load[2]",
+      "subsystem": "pieces",
+      "rva": "0x009D3995",
+      "rva_int": 10303893,
+      "old": [
+        72,
+        139,
+        80,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        80,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "pieces.load[3]",
+      "subsystem": "pieces",
+      "rva": "0x00EF5F6F",
+      "rva_int": 15687535,
+      "old": [
+        72,
+        139,
+        80,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        80,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "pieces.load[4]",
+      "subsystem": "pieces",
+      "rva": "0x014201C5",
+      "rva_int": 21103045,
+      "old": [
+        72,
+        139,
+        86,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        86,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "constant_alignment[4]",
+      "subsystem": "cbv_alignment",
+      "rva": "0x0248D6ED",
+      "rva_int": 38328045,
+      "old": [
+        65,
+        184,
+        16,
+        0,
+        0,
+        0
+      ],
+      "new": [
+        65,
+        184,
+        0,
+        1,
+        0,
+        0
+      ],
+      "note": "PC D3D12 CBV alignment: 16B -> 256B"
+    },
+    {
+      "name": "constant_alignment[5]",
+      "subsystem": "cbv_alignment",
+      "rva": "0x0248D79D",
+      "rva_int": 38328221,
+      "old": [
+        65,
+        184,
+        16,
+        0,
+        0,
+        0
+      ],
+      "new": [
+        65,
+        184,
+        0,
+        1,
+        0,
+        0
+      ],
+      "note": "PC D3D12 CBV alignment: 16B -> 256B"
+    },
+    {
+      "name": "pieces.load[12]",
+      "subsystem": "pieces",
+      "rva": "0x0325A33B",
+      "rva_int": 52798267,
+      "old": [
+        72,
+        139,
+        80,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        80,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "pieces.load[5]",
+      "subsystem": "pieces",
+      "rva": "0x039DB069",
+      "rva_int": 60665961,
+      "old": [
+        73,
+        139,
+        87,
+        24
+      ],
+      "new": [
+        73,
+        139,
+        87,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "pieces.load[6]",
+      "subsystem": "pieces",
+      "rva": "0x039DB2F6",
+      "rva_int": 60666614,
+      "old": [
+        72,
+        139,
+        87,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        87,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "pieces.load[7]",
+      "subsystem": "pieces",
+      "rva": "0x03A00EFC",
+      "rva_int": 60821244,
+      "old": [
+        72,
+        139,
+        80,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        80,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "pieces.load[8]",
+      "subsystem": "pieces",
+      "rva": "0x043C5937",
+      "rva_int": 71063863,
+      "old": [
+        73,
+        139,
+        84,
+        36,
+        24
+      ],
+      "new": [
+        73,
+        139,
+        84,
+        36,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "pieces.load[9]",
+      "subsystem": "pieces",
+      "rva": "0x04B95C27",
+      "rva_int": 79256615,
+      "old": [
+        72,
+        139,
+        87,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        87,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "constant_alignment[0]",
+      "subsystem": "cbv_alignment",
+      "rva": "0x04D9F530",
+      "rva_int": 81392944,
+      "old": [
+        65,
+        184,
+        16,
+        0,
+        0,
+        0
+      ],
+      "new": [
+        65,
+        184,
+        0,
+        1,
+        0,
+        0
+      ],
+      "note": "PC D3D12 CBV alignment: 16B -> 256B"
+    },
+    {
+      "name": "pieces.load[10]",
+      "subsystem": "pieces",
+      "rva": "0x04E96CBB",
+      "rva_int": 82406587,
+      "old": [
+        72,
+        139,
+        80,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        80,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "constant_alignment[1]",
+      "subsystem": "cbv_alignment",
+      "rva": "0x04EECCD0",
+      "rva_int": 82758864,
+      "old": [
+        65,
+        184,
+        16,
+        0,
+        0,
+        0
+      ],
+      "new": [
+        65,
+        184,
+        0,
+        1,
+        0,
+        0
+      ],
+      "note": "PC D3D12 CBV alignment: 16B -> 256B"
+    },
+    {
+      "name": "pieces.load[11]",
+      "subsystem": "pieces",
+      "rva": "0x04F801C6",
+      "rva_int": 83362246,
+      "old": [
+        72,
+        139,
+        80,
+        24
+      ],
+      "new": [
+        72,
+        139,
+        80,
+        56
+      ],
+      "note": "Rewrite RageGpuBuffer +0x18 (cpu_memory) -> +0x38 (gpu_address)"
+    },
+    {
+      "name": "audio_mix_unlock.je",
+      "subsystem": "audio",
+      "rva": "0x05267747",
+      "rva_int": 86406983,
+      "old": [
+        15,
+        132,
+        174,
+        5,
+        0,
+        0
+      ],
+      "new": [
+        15,
+        132,
+        50,
+        5,
+        0,
+        0
+      ],
+      "note": "Retarget early return je -> unlocking exit 0x05267C7F"
+    }
+  ],
+  "render_phases": [
+    {
+      "id": 1,
+      "name": "lighting"
+    },
+    {
+      "id": 2,
+      "name": "radar"
+    },
+    {
+      "id": 6,
+      "name": "video"
+    },
+    {
+      "id": 7,
+      "name": "script"
+    },
+    {
+      "id": 9,
+      "name": "trees"
+    },
+    {
+      "id": 10,
+      "name": "scene"
+    },
+    {
+      "id": 11,
+      "name": "scene, water"
+    },
+    {
+      "id": 15,
+      "name": "scene, post effects"
+    },
+    {
+      "id": 17,
+      "name": "water surface"
+    },
+    {
+      "id": 18,
+      "name": "reflection map"
+    },
+    {
+      "id": 19,
+      "name": "indirect lighting"
+    },
+    {
+      "id": 21,
+      "name": "paraboloid shadows"
+    },
+    {
+      "id": 22,
+      "name": "cascade shadows"
+    },
+    {
+      "id": 23,
+      "name": "cascade shadows 0"
+    },
+    {
+      "id": 24,
+      "name": "cascade shadows 1"
+    },
+    {
+      "id": 25,
+      "name": "cascade shadows 2"
+    },
+    {
+      "id": 26,
+      "name": "cascade shadows 3"
+    },
+    {
+      "id": 29,
+      "name": "phone"
+    },
+    {
+      "id": 30,
+      "name": "hud"
+    },
+    {
+      "id": 31,
+      "name": "front end"
+    },
+    {
+      "id": 32,
+      "name": "preamble"
+    },
+    {
+      "id": 33,
+      "name": "terrain virtual texture"
+    },
+    {
+      "id": 34,
+      "name": "height map"
+    },
+    {
+      "id": 35,
+      "name": "g-buffer"
+    },
+    {
+      "id": 38,
+      "name": "ped damage"
+    },
+    {
+      "id": 40,
+      "name": "rain update"
+    },
+    {
+      "id": 41,
+      "name": "rain collision map"
+    },
+    {
+      "id": 43,
+      "name": "mirror reflection"
+    },
+    {
+      "id": 44,
+      "name": "trail map"
+    },
+    {
+      "id": 45,
+      "name": "meshlet flush"
+    },
+    {
+      "id": 46,
+      "name": "ray-traced local shadows"
+    },
+    {
+      "id": 47,
+      "name": "ray-traced directional shadows"
+    },
+    {
+      "id": 48,
+      "name": "hair cascade shadows"
+    },
+    {
+      "id": 59,
+      "name": "lens distortion"
+    },
+    {
+      "id": 62,
+      "name": "begin of the frame's draws"
+    },
+    {
+      "id": 64,
+      "name": "end of the frame's draws"
+    },
+    {
+      "id": 65,
+      "name": "g-buffer, depth prepass"
+    },
+    {
+      "id": 66,
+      "name": "g-buffer, first"
+    },
+    {
+      "id": 69,
+      "name": "g-buffer, batch lod"
+    },
+    {
+      "id": 70,
+      "name": "g-buffer, lod"
+    },
+    {
+      "id": 73,
+      "name": "g-buffer, cutout"
+    },
+    {
+      "id": 74,
+      "name": "g-buffer, decals"
+    },
+    {
+      "id": 76,
+      "name": "g-buffer, trees"
+    },
+    {
+      "id": 77,
+      "name": "g-buffer, grass"
+    },
+    {
+      "id": 79,
+      "name": "g-buffer, hair"
+    },
+    {
+      "id": 82,
+      "name": "g-buffer, last"
+    }
+  ]
+}

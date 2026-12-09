@@ -1,0 +1,115 @@
+# Yellowstone — Native PC Port Engineering Devlog & Roadmap
+
+> **Unified Native PC Runtime (`game_pc_native.exe` + `yellowstone_pc.dll`)**
+> *Cleanroom static PE rewrite & vendored D3D12/DXR/Audio/HID PC engine for retail build `1.0.2.1` (strictly read-only game directory)*
+>
+> **Last Updated:** `2026-12-09` · **Target Focus:** Maximum **RAW Native FPS** (Frame Generation **OFF** by default), flat frametimes, and lean VRAM/RAM
+> **Reference Rig:** AMD Ryzen 9 9950X3D (16c/32t · 96 MB 3D V-Cache CCD0) · NVIDIA RTX 5090 (32 GB, ReBAR `GPU_UPLOAD` active) · 64 GB DDR5 · Windows 11 · D3D12 Agility SDK `1.620.2` (`ID3D12Device15` + `D3D12_OPTIONS22`)
+
+---
+
+## Quick Telemetry Snapshot (Zero Frame Generation)
+
+| Preset / Resolution | Upscaler (Internal -> Output) | Raw In-Game FPS | Median / 95th / 99th / Max | Heavy ~8.5k-Draw City | CPU Prep | System RAM | Dropped Draws |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Series X + Ultra** (`1080p`, unrecorded, **Wave 2**) | DLSS 4 Quality (`1280x720` -> `1920x1080`) | **`88.5–89.7 FPS`** | **`11.4 / 13.1 / 13.7 / 14.6 ms`** | **`61.7 FPS`** (`15.3 ms` med) | **`1.7 ms`** | **`10.55 GB`** | **`0`** |
+| **Series X + Ultra** (`1440p`, unrecorded, **Wave 2**) | DLSS 4 Quality (`1712x960` -> `2560x1440`) | **`79.9 FPS`** | **`12.5 / 14.8 / 15.6 / 15.9 ms`** | **`63.0 FPS`** (`15.2 ms` med) | **`1.6 ms`** | **`10.70 GB`** | **`0`** |
+| *Previous Series X + Ultra (`1080p`, Wave 1)* | *DLSS 4 Quality (`1280x720` -> `1920x1080`)* | *`82.7–82.8 FPS`* | *`11.6 / 13.6 / 15.9 ms`* | *`61.3 FPS` (`15.2 ms` med)* | *`1.8–1.9 ms`* | *`9.38 GB`* | *`0`* |
+| *Previous Series X + Ultra (`1440p`, pre-Wave 1/2)* | *DLSS 4 Quality (`1712x960` -> `2560x1440`)* | *`63.0–63.3 FPS`* | *`15.8 / 17.7 / 18.7 ms`* | — | *`2.0–2.1 ms`* | *`~10.0 GB`* | *`0`* |
+| **Series S + High-FPS** (`1440p`, unrecorded) | DLSS 4 Balanced (`1488x832` -> `2560x1440`) | **`66.5–68.5 FPS`** | **`14.6–15.0 ms`** | — | **`1.7 ms`** | **`9.5 GB`** | **`0`** |
+| *Reference Foxhunt `dist` baseline* | *Zen 5 Fat-LTO baseline on same PC* | *`53.4–58.5 FPS`* | *`17.1–18.7 ms`* | — | *`2.5–2.9 ms`* | — | *`0`* |
+
+- **GPU Utilization:** `95–100% BUSY` · **`0.0–0.1 ms` GPU wait** · **Zero** frame generation (`FOXHUNT_DLSS_FG=0`) · **Zero** sky/denoiser flicker.
+- **Frametime rock-solidity (zero spikes above `16 ms`!):**
+  - `1080p` Series X + Ultra (436 settled frames): **`11.4 ms`** median, **`13.7 ms`** 99th (`73.0 FPS` 1% low), **`14.6 ms` worst single frame** (`68.5 FPS` min), **`0.8 ms`** median frame-to-frame delta.
+  - `1440p` Series X + Ultra (398 settled frames): **`12.5 ms`** median, **`15.6 ms`** 99th (`64.1 FPS` 1% low), **`15.9 ms` worst single frame** (`62.9 FPS` min — every single frame >60 FPS raw!).
+
+---
+
+## Architecture Status: Native PC vs Console Translation Surface
+
+Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_native.exe`) executes x86-64 instructions directly on host silicon with offline `.recomp` trampolines and a single unified native runtime DLL (`yellowstone_pc.dll`).
+
+| Subsystem | Status | Implementation | Remaining Console Translation / Work |
+| :--- | :---: | :--- | :--- |
+| **1. Binary & Loader** | **100% Native** | Offline PE static rewriter, `.recomp` trampoline table, unified `yellowstone_pc.dll` IAT (zero shim DLLs) | None — direct native x86-64 Windows PE execution |
+| **2. CPU Scheduling & OS** | **100% Native** | Ryzen 9950X3D 96 MB 3D V-Cache CCD0 thread affinity (`mask=0xFFFF`), 0.5 ms `NtSetTimerResolution`, virtual `ConsoleMode` registry hooks | None |
+| **3. Graphics Pipeline (`gpu_engine`)** | **~85% Optimized** | Vendored Zen 5 Fat-LTO D3D12 engine; lock-free `SingleOwner` `HostList` (`deferred`/`scratch`/`named`/`entries`/`leases`/`open_uavs`); zero-clone `Memo::find`; dirty-range `Sent::constants`; `uint4`/`uint2` ReBAR copy-scatter (`1024 B` chunk / `256 KiB` cap); targeted `D3D12_BUFFER_BARRIER`s (`heapfeed` + `pieces` + `Shadow::owned`); scoped RTAS & targeted UAV barriers; Agility SDK `1.620.2` (`ID3D12Device15`) | D3D12X -> PC D3D12 command/shadow translation; next: cross-call `BarrierX` coalescing, selective `behind_copies()`, inter-list bubble reduction |
+| **4. Shaders, Upscaling & RT** | **Cached Native** | GFX10 -> DXIL SM 6.6 static shader translation cached on disk; DLSS 4 (Preset M); DXR 1.1 hardware ray tracing | Console shaders ship as AMD GFX10 machine code (translated once & disk-cached); next: incremental TLAS refits |
+| **5. Audio Pipeline** | **Native PC + SW Codecs** | Native Windows `xaudio2_9.dll` / WASAPI mix; AVX2 FFT convolution reverb (`XDsp*`); MMCSS `"Pro Audio"` XMA2 hardware decoder (`AcpHal*`); `opus-pure` + pitch-ramp SRC (`XApu*`) | PC lacks Xbox SHAPE/APU silicon, so XMA2 & Opus/SRC decode on dedicated background CPU thread |
+| **6. Input, Storage & Platform** | **100% Native** | Native Win32 HID for Sony DualSense / DualSense Edge / DualShock 4 (Bluetooth & USB + CRC-32 rumble), XInput slots `0..3`, keyboard/mouse, Win32 file I/O + AVX2 `zlib-rs`/`bcpack`, local disk `XGameSave` | Offline cleanroom GDK/Xbox Live surface (`XUser`/`XAsync`/`XPackage`) |
+
+---
+
+## Engineering Roadmap (Next Optimization Waves)
+
+### Wave A — GPU Barrier & Command-List Efficiency (Shipped & Verified)
+- [x] **Agility SDK `1.620.2` via `ID3D12SDKConfiguration1::CreateDeviceFactory`** (`host.rs`): enables `ID3D12Device15` + `D3D12_OPTIONS22` (`CreateByteOffsetViewsSupported=true`) without PE exports on `game_pc_native.exe`, permanently fixing the 4 GiB buffer-view device-removal crash (`0x887A0005`).
+- [x] **Targeted `D3D12_BUFFER_BARRIER` lowering (`heapfeed`, `pieces`, `Shadow::owned`)** (`barriers.rs`, `shadow.rs`): replaces full-GPU L2-flushing `D3D12_GLOBAL_BARRIER`s with targeted `D3D12_BUFFER_BARRIER`s (with per-resource subsumption & coalescing and non-allocating `shadow::existing_exclusive`).
+- [x] **Scoped RTAS Enhanced Barrier & Targeted UAV Barriers** (`rt.rs`, `host.rs`): replaces legacy full-GPU null-resource UAV stalls in RTAS post-build, `give_sizes`, `HostList::prelude`, `card_constants_at`, `small_and_heap_send`, and `card_before` with scoped Enhanced or per-resource UAV barriers.
+- [ ] **Deferred cross-call barrier coalescing** (`barriers.rs`, `host.rs`): accumulate adjacent `BarrierX` calls on `HostList` and flush once before Draw/Dispatch/Indirect/Copy/Clear/Close.
+- [ ] **Inter-list bubble & preamble reduction** (`host.rs`, `list.rs`): reduce the `135–200` host command lists/frame (`0.89 ms` `lists of one submission` + `0.46 ms` `list start`).
+
+### Wave B — CPU Recording & Copy-Queue Overlap (Shipped & Verified)
+- [x] **Vectorized `uint4`/`uint2` Copy-Scatter + ReBAR `GPU_UPLOAD` ring + wider `1024 B` / `256 KiB` scatter envelope** (`host.rs`, `heapfeed.rs`): upgraded `COPY_SCATTER_CS` to 128-bit `Load4`/`Store4`, placed the scatter descriptor ring in ReBAR VRAM, moved `HeapBatch::target` to `&'static ID3D12Resource`, replaced `copy_waited` mutex with `[AtomicU64; 2]`, and slashed DMA copies `147 -> 72/frame` (fed-heap DMA fallbacks `-96%`, `78 -> 3/frame`).
+- [x] **Dirty-range root constant updates & zero-clone `Memo::find`** (`draw.rs`): diffs `[first..=last]` dirty dwords in `Sent::constants` across `9,109` constant binds/frame, borrows `&Arc<Shadow>` from `Memo::find` (zero atomic refcount bouncing across recording threads), and uses cached `s.gpu_base()` in `view_bias`.
+- [x] **Lock-free `HostList` recording fields** (`host.rs`): moved `deferred` (`SingleOwner<RefCell<Deferred>>`), `scratch`, `named`, `entries`, `away`, `twins`, `leases`, `open_uavs`, and `indirect_args` off `Mutex` to zero-lock `SingleOwner<T>`.
+- [ ] **Selective `behind_copies()` synchronization** (`host.rs`): eliminate the remaining `0.15 ms/frame` graphics-queue stall behind copy-queue uploads on submissions that don't read newly-written heap ranges.
+
+### Wave C — Long-Session Streaming & Memory Hygiene
+- [ ] **Open-world VRAM/RAM stability soak** (`F9`/`F11` teleport & driving tours): tighten idle `shadow` / `scratch` / `BVH` eviction so VRAM stays flat around `6.7–8.1 GB` and RAM around `9.5–10.0 GB` over multi-hour sessions.
+- [ ] **Optional DualSense adaptive trigger forwarding** (`pc_platform.cpp`): map RAGE trigger resistance curves onto Bluetooth/USB DualSense `0x31`/`0x02` output reports.
+
+---
+
+## Devlog History
+
+### Entry 06 — `2026-12-09` · Wave 2 Optimizations: `89.7 FPS` Raw 1080p / `79.9 FPS` Raw 1440p Series X Ultra (`14.6 ms` / `15.9 ms` Worst Frame, Zero FG)
+- **Every change built with zero warnings, passed `1/1` CTest, and live-verified for 80s in Vice City gameplay (Frame Gen OFF):**
+  1. **Change 5** (`host.rs` — lock-free `HostList::deferred`, `leases`, `open_uavs`, `indirect_args` via `SingleOwner<RefCell<...>>`): eliminated atomic SRWLOCK traffic across 59 recording/submission call sites; cut unprofiled CPU prep by `-0.2 ms` (`1.9 -> 1.7 ms`, 9k-draw city `2.3 -> 2.1 ms`).
+  2. **Change 6** (`host.rs`, `heapfeed.rs` — wider `SCATTER_CHUNK_BYTES = 1024` / `SCATTER_MAX_BYTES = 256 KiB`, `&'static ID3D12Resource` `HeapBatch::target`, atomic `copy_waited`): slashed DMA copies in half (**`147 -> 72 dma/frame`**), cut fed-heap DMA fallbacks **96%** (`78 -> 3/frame`), and reduced GPU time `-0.17 ms` (`14.10 -> 13.93 ms`).
+  3. **Change 7** (`shadow.rs`, `barriers.rs` — non-allocating `shadow::existing_exclusive` + targeted `D3D12_BUFFER_BARRIER` lowering for `pieces` and `Shadow::owned`): cut GPU time another **`-0.31 ms`** (`13.93 -> 13.58–13.65 ms`).
+  4. **Change 8** (`draw.rs`, `rt.rs`, `host.rs` — zero-`Arc::clone` borrowed `Memo::find` across per-draw/constant/root-view lookups, cached `s.gpu_base()` in `view_bias`, and replacing remaining legacy null-resource UAV stalls in `rt::give_sizes`, `HostList::prelude`, `card_constants_at`, `small_and_heap_send`, and `card_before` with scoped Enhanced / per-resource UAV barriers): cut GPU time another **`-0.27 ms`** (`13.65 -> 13.32–13.40 ms`, **`-0.75 ms` total GPU saved across Wave 2**), finished multi-threaded draw recording ~2 ms earlier per frame, and lifted profiled FPS `+4.5–5.0 FPS`.
+- **Clean unprofiled production results (Frame Gen OFF, DLSS 4 Quality `0.67`, zero errors, zero dropped draws):**
+  - **1080p Series X + Ultra:** **`88.5–89.7 FPS`** (`11.4 ms` median, `13.1 ms` 95th, **`13.7 ms` 99th / `73.0 FPS` 1% low**, **`14.6 ms` worst single frame** over 436 settled frames, `0.8 ms` median delta, `1.7 ms` CPU prep, `10.55 GB` RAM) — **`+6.3 FPS` raw over Wave 1!**
+  - **1440p Series X + Ultra:** **`79.9 FPS`** (`12.5 ms` median, `14.8 ms` 95th, **`15.6 ms` 99th / `64.1 FPS` 1% low**, **`15.9 ms` worst single frame** over 398 settled frames, `1.6 ms` CPU prep, `10.70 GB` RAM, **`63.0 FPS`** heavy 8.3k-draw city) — **every single frame above 60 FPS raw (`+26.4%` raw FPS vs Entry 04)!**
+
+### Entry 05 — `2026-12-09` · Long-Session Crash Fix (Agility SDK `1.620.2` / `ID3D12Device15`) & Wave A/B Optimizations (`82.8 FPS` 1080p / `79.0 FPS` 1440p Series X Ultra, Zero FG)
+- **Root-caused & fixed `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` after ~7 min open-world driving:**
+  - `game_pc_native.exe` lacked `D3D12SDKVersion`/`D3D12SDKPath` PE exports, causing Windows to ignore `out\D3D12\D3D12Core.dll` (`1.620.2`) and fall back to inbox System32 D3D12 (`ID3D12Device15=false`, `D3D12_OPTIONS22=false`), which removes the device when a buffer SRV crosses 4 GiB.
+  - Wired `ID3D12SDKConfiguration1::CreateDeviceFactory(620, ".\D3D12\")` directly inside `gpu_engine\src\host.rs` -> verified **`ID3D12Device15=true`**, **`D3D12_OPTIONS22` (`CreateByteOffsetViewsSupported=true`)**, and **`D3D12_OPTIONS16` (`GPUUploadHeapSupported=true` ReBAR)**.
+  - Hardened stability by restoring `LATE_MOST = 256` (within `IDLE_FRAMES = 4` safety margin) and adding `self.behind_copies(queue)` + accurate submission tracking to the `execute_own` Present fast path.
+- **Step-by-step verified optimization progression (tested live after every single change, `1080p` Series X Ultra, `FOXHUNT_CARD_TIMES=1`, Frame Gen OFF):**
+  1. Post-fix baseline: `71.9 FPS` (`14.0 ms` med, `12.59 ms` GPU, `2.0 ms` prep, `49.6 FPS` 9k-draw city)
+  2. **Change 1** (`uint4`/`uint2` `ByteAddressBuffer` scatter copy + ReBAR `GPU_UPLOAD` desc ring + cached `CopyCmd` interfaces): prep `2.0 -> 1.8 ms`, `small_send` `1.39 -> 1.32 ms`, copy-queue wait `0.132 -> 0.123 ms`, 9k-draw city `49.6 -> 53.0 FPS`
+  3. **Change 2** (Targeted `D3D12_BUFFER_BARRIER` lowering for fed-heap buffers): `72.2 FPS`, GPU time `12.69 -> 12.47 ms`, GPU wait `0.5 -> 0.3 ms`
+  4. **Change 3** (Dirty-range `[first..=last]` `Sent::constants` + lock-free `SingleOwner<T>` on `HostList` recording fields): **`74.1 FPS`**, median `13.9 -> 13.5 ms`, GPU time `12.47 -> 12.17 ms`
+  5. **Change 4** (Scoped `SYNC_BUILD_RTAS` Enhanced Barrier + removed duplicate `uav_barrier()` in `rt.rs`): **`75.2 FPS`** (`13.4 ms` med, `15.2 ms` 95th, `1.7 ms` prep, `53.8 FPS` 9k-draw city)
+- **Clean unprofiled production results (Frame Gen OFF, zero errors, zero dropped draws):**
+  - **1080p Series X + Ultra (DLSS Quality):** **`82.7–82.8 FPS`** (`11.6 ms` median, `13.6 ms` 95th, `15.9 ms` 99th, `0.8 ms` median delta, `9.38 GB` RAM)
+  - **1440p Series X + Ultra (DLSS Quality):** **`79.0 FPS`** (`12.6 ms` median, `14.8 ms` 95th, `18.2 ms` 99th, `1.7 ms` prep — **+25.0% raw FPS over Entry 04's `63.0–63.3 FPS`!**)
+
+### Entry 04 — `2026-12-08` · Native Audio Decoders (XMA2 + Opus/SRC) & Native DualSense Bluetooth/USB HID
+- **Fixed broken/missing in-game audio:** replaced stubbed `XApu*` (which had wrong 1-arg `XApuConnect` ABI) and decoder-less `AcpHal*` with a real MMCSS `"Pro Audio"` high-priority **XMA2 hardware decoder** (`audio_xma.rs`) and full **`opus-pure` + pitch-ramping SRC** decoder (`audio_opus.rs`).
+- **Fixed PS5 DualSense controller:** implemented a zero-dependency Win32 HID reader + CRC-32 Bluetooth rumble driver directly in `pc_platform.cpp` supporting **DualSense (`054C:0CE6`)**, **DualSense Edge (`054C:0DF2`)**, and **DualShock 4** over both Bluetooth (`0x31`/`0x11` + `0x01` fallback) and USB, plus automatic XInput slot `0..3` scanning.
+- **Verified Series X + Ultra frametimes at 1440p:** `63.0–63.3 FPS` raw (DLSS Quality, FG OFF), `15.8 ms` median, `17.7 ms` 95th, `18.7 ms` 99th, **`19.4 ms` longest frame** over 320 settled frames (`1.2 ms` median delta, `8.1 GB` VRAM, `10.0 GB` RAM).
+
+### Entry 03 — `2026-12-08` · Vendored `gpu_engine` Deep Optimization Pass (+21.5% Raw 1440p FPS, No Frame Gen)
+- Vendored `gpu_engine` directly into `D:\yellowstone\recomp\gpu_engine` and built with Zen 5 native Fat-LTO (`-C target-cpu=native`, `lto = "fat"`, `codegen-units = 1`).
+- **Key changes:**
+  - Replaced `List::state` & `List::uploads` `Mutex`es with `UnsafeCell` (~250,000 SRWLOCK ops/frame eliminated across 8 recording threads) + stack `[Barrier; 16]` fast-path + lock-free `HAS_WAITED`.
+  - Replaced `Root::Constants(Vec<u32>)` with inline `SmallConsts` (11,000+ heap allocs/frame eliminated) + per-list batched `local_drawn`/`local_dispatched` atomics.
+  - Added bidirectional barrier subsumption in `compact_globals()` + batched `HostList::stated_batch()` + gated `HostList::used_pipeline` `BTreeSet<String>` allocs behind `diagnostics`.
+  - Raised `LATE_MOST` (`256 -> 512`, cutting `submission not yet sent` GPU starvation by **31%**) and swapchain `BUFFERS` (`2 -> 3`).
+  - Added fast-path `Host::submit` for `execute_own` (present copy) so Present skips `small_and_heap_send` and `behind_copies` GPU stalls.
+  - Replaced `MARKS.heaps` mutex with lock-free `[[AtomicUsize; 2]; 3]` (4,000+ locks/frame eliminated).
+  - Enabled 0.5 ms Windows timer (`timeBeginPeriod(1)` + `NtSetTimerResolution(5000)`), skipped `sleep(Duration::ZERO)` yields in `frame::wait`, and defaulted `FOXHUNT_REFLEX=off` + `FOXHUNT_SHARPENING=0.0` for maximum raw throughput.
+- **Result:** 1440p raw FPS jumped from **`55.1–56.4 FPS` -> `66.5–68.5 FPS`** unrecorded (`63.5–65.2 FPS` recording 1440p60 MP4, `100%` GPU busy, `1.7 ms` CPU prep); 1080p reached **`65.7–70.5 FPS`** (`54.4` 1% low).
+
+### Entry 02 — `2026-12-08` · 9950X3D V-Cache CCD0 Placement, 8-Thread Subrender & Settings Offset Fix
+- Fixed missing `+0x450` system-section offset in `rage_pc_hooks.cpp` (`0x638..0x660`), unlocking `120 FPS` cap and custom PC resolutions for both Series X and Series S UI memory pools while respecting sky/denoiser-sensitive keys.
+- Added dynamic 3D V-Cache CCD0 detection (`GetLogicalProcessorInformationEx` -> `mask=0xFFFF`, 16 logical CPUs) + virtual `ConsoleMode` registry hooks (`0x64` Series X / `0x60` Series S).
+- A/B verified 8-thread subrender expansion (`5 -> 8` recording threads, async compute off) delivers **+31% raw FPS** over 5 threads + async compute (`56.7` vs `43.4 FPS`).
+
+### Entry 01 — `2026-12-08` · Unified Native PC Port Bring-Up (`game_pc_native.exe` + `yellowstone_pc.dll`)
+- Eliminated separate console shim DLLs in favor of a single statically-linked `yellowstone_pc.dll` (C++20 platform/hooks + Rust GPU bridge) running unmodified read-only `D:\GTA6\GTA6` assets directly into live Vice City gameplay with `0` dropped draws.

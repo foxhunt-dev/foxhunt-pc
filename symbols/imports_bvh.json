@@ -1,0 +1,39 @@
+{
+  "target": "game_scarlett_master.exe",
+  "build": "1.0.2.1",
+  "summary": {
+    "total_dlls": 21,
+    "native_win32_dlls": 19,
+    "console_shim_dlls": 2,
+    "title_bundled_dlls": 0,
+    "native_pc_runtime_dlls": 0,
+    "total_imports": 57,
+    "native_win32_imports": 55,
+    "console_shim_imports": 2,
+    "title_bundled_imports": 0,
+    "native_pc_runtime_imports": 0
+  },
+  "dlls": [
+    {"name": "d3d12_xs.dll", "class": "console_shim", "count": 1, "imports": ["D3D12SerializeVersionedRootSignature"]},
+    {"name": "xmem.dll", "class": "console_shim", "count": 1, "imports": ["XMemVirtualQuery"]},
+    {"name": "api-ms-win-core-debug-l1-1-0.dll", "class": "native_win32", "count": 3, "imports": ["OutputDebugStringW", "OutputDebugStringA", "IsDebuggerPresent"]},
+    {"name": "api-ms-win-core-processthreads-l1-1-0.dll", "class": "native_win32", "count": 4, "imports": ["TerminateProcess", "GetCurrentProcessId", "GetCurrentProcess", "GetCurrentThreadId"]},
+    {"name": "MSVCP140.dll", "class": "native_win32", "count": 2, "imports": ["?_Xlength_error@std@@YAXPEBD@Z", "?_Xbad_function_call@std@@YAXXZ"]},
+    {"name": "VCRUNTIME140_1.dll", "class": "native_win32", "count": 1, "imports": ["__CxxFrameHandler4"]},
+    {"name": "VCRUNTIME140.dll", "class": "native_win32", "count": 12, "imports": ["__std_exception_destroy", "__std_exception_copy", "memset", "memcmp", "_CxxThrowException", "__C_specific_handler", "__current_exception_context", "memcpy", "__std_type_info_destroy_list", "memmove", "__std_terminate", "__current_exception"]},
+    {"name": "api-ms-win-crt-math-l1-1-0.dll", "class": "native_win32", "count": 1, "imports": ["_isnan"]},
+    {"name": "api-ms-win-crt-runtime-l1-1-0.dll", "class": "native_win32", "count": 12, "imports": ["_configure_narrow_argv", "_seh_filter_dll", "_initterm_e", "_initterm", "_execute_onexit_table", "_errno", "_initialize_onexit_table", "_invalid_parameter_noinfo", "_initialize_narrow_environment", "_invalid_parameter_noinfo_noreturn", "_cexit", "terminate"]},
+    {"name": "api-ms-win-crt-stdio-l1-1-0.dll", "class": "native_win32", "count": 2, "imports": ["__stdio_common_vsprintf", "__stdio_common_vsprintf_s"]},
+    {"name": "api-ms-win-crt-string-l1-1-0.dll", "class": "native_win32", "count": 1, "imports": ["strncpy_s"]},
+    {"name": "api-ms-win-crt-heap-l1-1-0.dll", "class": "native_win32", "count": 3, "imports": ["malloc", "free", "_callnewh"]},
+    {"name": "api-ms-win-core-synch-l1-1-0.dll", "class": "native_win32", "count": 2, "imports": ["ReleaseSRWLockExclusive", "AcquireSRWLockExclusive"]},
+    {"name": "api-ms-win-core-synch-l1-2-0.dll", "class": "native_win32", "count": 2, "imports": ["WakeAllConditionVariable", "SleepConditionVariableSRW"]},
+    {"name": "api-ms-win-core-rtlsupport-l1-1-0.dll", "class": "native_win32", "count": 3, "imports": ["RtlVirtualUnwind", "RtlLookupFunctionEntry", "RtlCaptureContext"]},
+    {"name": "api-ms-win-core-errorhandling-l1-1-0.dll", "class": "native_win32", "count": 2, "imports": ["UnhandledExceptionFilter", "SetUnhandledExceptionFilter"]},
+    {"name": "api-ms-win-core-processthreads-l1-1-1.dll", "class": "native_win32", "count": 1, "imports": ["IsProcessorFeaturePresent"]},
+    {"name": "api-ms-win-core-profile-l1-1-0.dll", "class": "native_win32", "count": 1, "imports": ["QueryPerformanceCounter"]},
+    {"name": "api-ms-win-core-sysinfo-l1-1-0.dll", "class": "native_win32", "count": 1, "imports": ["GetSystemTimeAsFileTime"]},
+    {"name": "api-ms-win-core-libraryloader-l1-2-0.dll", "class": "native_win32", "count": 1, "imports": ["DisableThreadLibraryCalls"]},
+    {"name": "api-ms-win-core-interlocked-l1-1-0.dll", "class": "native_win32", "count": 1, "imports": ["InitializeSListHead"]}
+  ]
+}

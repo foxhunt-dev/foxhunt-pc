@@ -1,0 +1,58 @@
+# Build outputs & Rust target directories
+/build/
+/target/
+/gpu_bridge/target/
+/gpu_engine/target/
+/launcher/target/
+/out/
+/dist/
+
+# Runtime storage, caches, saves, logs, crash dumps
+pc_storage/
+*.log
+*.dmp
+*.dat
+
+# STRICT: Never commit game files, retail binaries, compiled DLLs/EXEs, or shaders
+*.exe
+*.dll
+*.lib
+*.pdb
+*.exp
+*.ilk
+*.obj
+*.o
+*.a
+*.rpf
+*.pak
+*.dxil
+*.cso
+*.fxc
+*.bin
+
+# Third-party / redistributable runtime folders (staged only in local/dist builds)
+D3D12/
+dlss/
+shader-replace/
+
+# Test recordings & screenshots
+*.mp4
+*.mkv
+*.avi
+*.png
+*.jpg
+*.bmp
+
+# Local user config & private credentials
+yellowstone_launcher.json
+yellowstone_pc.ini
+docs/devlog/rentry_credentials.json
+
+# IDE / OS noise
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
