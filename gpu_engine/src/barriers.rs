@@ -1338,6 +1338,18 @@ impl Pending {
         self.calls += 1;
     }
 
+    pub(crate) fn append_pending(&mut self, other: &Pending) {
+        self.kept.extend_from_slice(&other.kept);
+        self.buffers.extend_from_slice(&other.buffers);
+        self.textures.extend_from_slice(&other.textures);
+        self.calls = self.calls.saturating_add(other.calls.max(1));
+    }
+
+    #[inline]
+    pub(crate) fn has_texture_conflict_pending(&self, other: &Pending) -> bool {
+        self.has_texture_conflict(&other.textures)
+    }
+
     pub(crate) fn flush(&mut self, list7: &ID3D12GraphicsCommandList7) {
         if self.is_empty() {
             return;
@@ -1347,6 +1359,84 @@ impl Pending {
         }
         record(list7, &self.kept, &self.buffers, &self.textures);
         self.clear();
+    }
+
+    /// Records barriers into `list7` on the worker thread while keeping the
+    /// entries intact so `Host::submit` can either reuse `list7` directly (when
+    /// standalone) or coalesce with adjacent barrier-only lists (when 2+ run back-to-back).
+    pub(crate) fn record_keep(&mut self, list7: &ID3D12GraphicsCommandList7) {
+        if self.is_empty() {
+            return;
+        }
+        if self.calls > 1 {
+            compact_entries(&mut self.kept, &mut self.buffers);
+            self.calls = 1;
+        }
+        record(list7, &self.kept, &self.buffers, &self.textures);
+    }
+}
+
+/// Coalesces consecutive barrier-only `HostList`s inside one submission into a
+/// single pooled DIRECT `ID3D12CommandList`, keeping chained transitions on the
+/// same texture in separate `Barrier()` calls on that same command list.
+/// When only a single barrier-only list stands alone, its own already-recorded
+/// command list is reused directly with zero submitting-thread recording cost.
+#[derive(Default)]
+pub(crate) struct MergedBarriers {
+    chunks: Vec<Pending>,
+    single_cmd: Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>,
+    count: u32,
+}
+
+impl MergedBarriers {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        p: &Pending,
+        cmd: &windows::Win32::Graphics::Direct3D12::ID3D12CommandList,
+    ) {
+        if p.is_empty() {
+            return;
+        }
+        if self.count == 0 {
+            self.single_cmd = Some(cmd.clone());
+        } else {
+            self.single_cmd = None;
+        }
+        self.count += 1;
+        if let Some(last) = self.chunks.last_mut()
+            && !last.has_texture_conflict_pending(p)
+        {
+            last.append_pending(p);
+        } else {
+            let mut next = Pending::default();
+            next.append_pending(p);
+            self.chunks.push(next);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_single(&mut self) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList> {
+        if self.count == 1 {
+            self.chunks.clear();
+            self.count = 0;
+            self.single_cmd.take()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn record_and_clear(&mut self, list7: &ID3D12GraphicsCommandList7) {
+        for chunk in &mut self.chunks {
+            chunk.flush(list7);
+        }
+        self.chunks.clear();
+        self.single_cmd = None;
+        self.count = 0;
     }
 }
 

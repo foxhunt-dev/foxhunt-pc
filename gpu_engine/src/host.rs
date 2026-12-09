@@ -194,6 +194,8 @@ impl CopyCmd {
 
 type CopyList = (u64, Option<crate::allocators::Lease>, CopyCmd);
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
+/// Direct-queue pooled lists for coalesced consecutive barrier-only title lists.
+static BARRIER_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
@@ -207,6 +209,12 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
 fn keep_copy(number: u64, lease: crate::allocators::Lease, cmd: CopyCmd) {
     lease.closed();
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), cmd));
+}
+
+/// Keeps a pooled DIRECT barrier-only list until submission `number` finishes.
+fn keep_barrier_list(number: u64, lease: crate::allocators::Lease, cmd: CopyCmd) {
+    lease.closed();
+    BARRIER_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), cmd));
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -7832,6 +7840,33 @@ impl Host {
         }
     }
 
+    /// A DIRECT-queue pooled list for coalesced consecutive barrier-only title lists.
+    fn barrier_list(&self) -> Option<(crate::allocators::Lease, CopyCmd)> {
+        let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
+        let kept = {
+            let mut pool = BARRIER_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
+            }
+            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+        };
+        drop(dropped_leases);
+        let cmd = match kept {
+            Some(cmd) => cmd,
+            None => CopyCmd::from_list(self.closed_list(crate::allocators::DIRECT)?).ok()?,
+        };
+        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &cmd.list)) {
+            Ok(lease) => Some((lease, cmd)),
+            Err(e) => {
+                tracing::warn!(error = %e, "barrier merge list: open failed");
+                None
+            }
+        }
+    }
+
     /// Ahead of submission `number`'s lists, under the submission lock:
     /// `copies` go to the copy queue in the order given, which is the order
     /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
@@ -11354,6 +11389,33 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        let mut merged_barriers = crate::barriers::MergedBarriers::default();
+        let flush_merged = |merged: &mut crate::barriers::MergedBarriers,
+                            lists: &mut Vec<Option<ID3D12CommandList>>| {
+            if merged.is_empty() {
+                return;
+            }
+            if let Some(single) = merged.take_single() {
+                lists.push(Some(single));
+                return;
+            }
+            let Some((lease, cmd)) = self.barrier_list() else {
+                fail(format_args!("no direct list for coalesced barrier-only lists"));
+            };
+            let Some(list7) = &cmd.list7 else {
+                fail(format_args!("coalesced barrier list is no ID3D12GraphicsCommandList7"));
+            };
+            crate::cardzones::layer(&cmd.list, false, "layer: coalesced barriers");
+            merged.record_and_clear(list7);
+            crate::cardzones::layer_close(&cmd.list);
+            // SAFETY: open direct list just recorded with valid barriers.
+            if let Err(e) = unsafe { cmd.list.Close() } {
+                fail(format_args!("coalesced barrier list did not close ({e})"));
+            }
+            let out = cmd.cmd.clone();
+            keep_barrier_list(this_submission, lease, cmd);
+            lists.push(Some(out));
+        };
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11390,20 +11452,36 @@ impl Host {
                 && repeat.syncs
                 && let Some(sync) = self.sync_list(this_submission)
             {
+                flush_merged(&mut merged_barriers, &mut lists);
                 lists.push(Some(sync));
             }
             if let Some(prelude) = list.prelude(&mut noted) {
+                flush_merged(&mut merged_barriers, &mut lists);
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset), or a title list with zero
-            // recorded GPU ops/barriers/textures/deferred steps, is not sent.
+            // recorded GPU ops/barriers/owned-texture transitions (state-only lists
+            // where all draws were culled — D3D12 state does not carry across lists),
+            // is skipped to eliminate empty command-list GPU preamble/drain bubbles.
+            // Consecutive barrier-only lists are coalesced into a single pooled DIRECT
+            // command list before the next GPU list or submission boundary.
             // Never skip Foxhunt's own internal lists (`own == true`, e.g. swapchain present copy).
-            let empty_no_ops = !own && late && !list.has_gpu_op() && list.untouched() && list.hudless() == 0;
+            let empty_no_ops = !own
+                && late
+                && !list.has_gpu_op()
+                && !list.has_pending_barriers()
+                && !list.has_away.load(Ordering::Relaxed)
+                && list.hudless() == 0;
             if list.released() || empty_no_ops {
                 crate::allocators::skipped();
+            } else if !own && list.is_barrier_only() {
+                list.layouts_submitted();
+                merged_barriers.push(list.pending_barriers_ref(), &list.cmd_list);
+                crate::allocators::skipped();
             } else {
+                flush_merged(&mut merged_barriers, &mut lists);
                 #[cfg(feature = "diagnostics")]
                 if list.untouched() {
                     crate::allocators::sent_untouched();
@@ -11421,10 +11499,12 @@ impl Host {
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
             if late && list.ends_at_write() {
+                flush_merged(&mut merged_barriers, &mut lists);
                 ends.push(lists.len());
             }
             record_stage(2, &mut prep_mark);
         }
+        flush_merged(&mut merged_barriers, &mut lists);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
@@ -12156,7 +12236,11 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
-        self.flush_barriers();
+        if self.is_barrier_only() {
+            unsafe { self.pending_barriers.get_mut().record_keep(&self.list7) };
+        } else {
+            self.flush_barriers();
+        }
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12329,6 +12413,24 @@ impl HostList {
     /// write after a read or another write, a read after a write, or the
     /// first ([`Named::last`]).
     #[inline]
+    pub(crate) fn has_pending_barriers(&self) -> bool {
+        self.has_pending_barriers.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn is_barrier_only(&self) -> bool {
+        !self.has_gpu_op.load(Ordering::Relaxed)
+            && self.has_pending_barriers.load(Ordering::Relaxed)
+            && !self.has_away.load(Ordering::Relaxed)
+            && self.hudless.load(Ordering::Relaxed) == 0
+    }
+
+    #[inline]
+    pub(crate) fn pending_barriers_ref(&self) -> &crate::barriers::Pending {
+        unsafe { self.pending_barriers.get_ref() }
+    }
+
+    #[inline]
     pub(crate) fn flush_barriers(&self) {
         if self.has_pending_barriers.swap(false, Ordering::Relaxed) {
             unsafe { self.pending_barriers.get_mut().flush(&self.list7) };
@@ -12341,10 +12443,10 @@ impl HostList {
         buffers: &[crate::barriers::Buffer],
         textures: &[crate::barriers::Texture],
     ) {
-        self.has_gpu_op.store(true, Ordering::Relaxed);
         let pending = unsafe { self.pending_barriers.get_mut() };
         if pending.has_texture_conflict(textures) {
             pending.flush(&self.list7);
+            self.has_gpu_op.store(true, Ordering::Relaxed);
         }
         pending.push(kept, buffers, textures);
         self.has_pending_barriers.store(true, Ordering::Relaxed);
