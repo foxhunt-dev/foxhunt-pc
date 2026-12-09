@@ -140,6 +140,16 @@ pub use host::{
     alt_enter, on_background_thread, on_every_report, on_failure, on_frame_thread, on_report,
     set_background_core_count, set_borderless,
 };
+
+/// Whether the active host D3D12 adapter is an AMD Radeon GPU (`VendorId == 0x1002`).
+pub fn is_amd_adapter() -> bool {
+    host::host().is_some_and(|h| h.is_amd())
+}
+
+/// Short display name of the active host D3D12 adapter (e.g. `"RTX 5090"`, `"RX 7900 XTX"`).
+pub fn adapter_name() -> String {
+    host::host().map_or_else(|| "GPU".to_owned(), |h| h.adapter_short_name())
+}
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

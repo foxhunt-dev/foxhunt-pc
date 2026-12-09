@@ -86,5 +86,8 @@ int32_t  ys_gpu_decode_bcpack(uint8_t bc_fmt, const uint8_t* src, size_t src_len
 HRESULT  ys_gpu_xg_suggest_swizzle(const void* desc, uint32_t flags, uint32_t* out_layout);
 HRESULT  ys_gpu_xg_create_texture_computer(const void* desc, void** out_computer);
 
+void     ys_gpu_pause_menu_register(void (*mouse_sens_cb)(uint32_t), uint32_t (*flush_saves_cb)(void));
+uint32_t ys_gpu_pause_menu_poll(uint32_t actions);
+
 } // extern "C"
 #endif // _WIN32

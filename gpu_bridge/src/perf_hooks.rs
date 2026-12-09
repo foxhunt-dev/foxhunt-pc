@@ -521,14 +521,14 @@ fn warp_tick_poll() {
         crate::log_msg("[WARP] YS_WARP_TEST=1 detected: starting automated open-world teleport benchmark");
     }
 
-    // Edge-detect F9 (0x78), F10 (0x79), F11 (0x7A)
+    // Edge-detect F9 (0x78), F6 (0x75, moved off F10 so F10 opens the Pause & Settings Menu), F11 (0x7A)
     const VK_F9: i32 = 0x78;
-    const VK_F10: i32 = 0x79;
+    const VK_F6: i32 = 0x75;
     const VK_F11: i32 = 0x7A;
     let f9 = (unsafe { GetAsyncKeyState(VK_F9) } as u16 & 0x8000) != 0;
-    let f10 = (unsafe { GetAsyncKeyState(VK_F10) } as u16 & 0x8000) != 0;
+    let f6 = (unsafe { GetAsyncKeyState(VK_F6) } as u16 & 0x8000) != 0;
     let f11 = (unsafe { GetAsyncKeyState(VK_F11) } as u16 & 0x8000) != 0;
-    let now_mask = (u32::from(f9)) | (u32::from(f10) << 1) | (u32::from(f11) << 2);
+    let now_mask = (u32::from(f9)) | (u32::from(f6) << 1) | (u32::from(f11) << 2);
     let prev_mask = WARP_KEY_MASK.swap(now_mask, Ordering::Relaxed);
     let pressed = now_mask & !prev_mask;
 
@@ -560,11 +560,11 @@ fn warp_tick_poll() {
     }
 
     if (pressed & 2) != 0 {
-        // F10: warp to active Pause Map GPS Waypoint
+        // F6: warp to active Pause Map GPS Waypoint
         if let Some((wx, wy)) = unsafe { read_gps_waypoint(base) } {
             unsafe { trigger_player_warp(base, "Map Waypoint", wx, wy, 25.0, 0.0) };
         } else {
-            crate::log_msg("[WARP] F10 pressed but no active Map GPS Waypoint set");
+            crate::log_msg("[WARP] F6 pressed but no active Map GPS Waypoint set");
         }
         return;
     }

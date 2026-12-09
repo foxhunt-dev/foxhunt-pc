@@ -15,6 +15,7 @@ mod audio_xma;
 mod copyback;
 mod heap_events;
 mod mips;
+mod pause_menu;
 mod perf_hooks;
 mod pieces;
 mod subrender;
@@ -349,31 +350,82 @@ pub extern "C" fn ys_gpu_bridge_init(
                 unsafe { std::env::set_var("FOXHUNT_DLSS_PATH", &dir) };
             }
         }
+        if std::env::var_os("FOXHUNT_FSR_PATH").is_none() {
+            let fsr_candidates = [
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("fsr"))),
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("fsr"))),
+            ];
+            if let Some(dir) = fsr_candidates.into_iter().flatten().find(|d| d.is_dir()) {
+                // SAFETY: called once during single-threaded GPU bridge init before worker threads start.
+                unsafe { std::env::set_var("FOXHUNT_FSR_PATH", &dir) };
+            }
+        }
         if foxhunt_gpu::dlss::wanted() {
+            // Prepare BOTH NVIDIA DLSS 4 (NGX) and AMD FidelityFX FSR 3.1/4 so
+            // NVIDIA RTX GPUs can use DLSS or FSR, and AMD Radeon RX 6000/7000/9000
+            // GPUs automatically run native AMD FSR 3.1 / FSR 4 + FSR Frame Gen.
             match foxhunt_gpu::dlss::prepare() {
                 Ok(line) => {
                     log_msg(&format!("[GPU-BRIDGE] DLSS ready: {line}"));
-                    for fg_line in foxhunt_gpu::dlssfg::prepare() {
-                        log_msg(&format!("[GPU-BRIDGE] DLSS-FG: {fg_line}"));
-                    }
-                    // Frame Generation is strictly OFF by default (raw native rendered FPS).
-                    // Opt-in only via explicit FOXHUNT_DLSS_FG=1..3.
-                    let fg_ask: u32 = std::env::var("FOXHUNT_DLSS_FG")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u32>().ok())
-                        .unwrap_or(0);
-                    if fg_ask > 0 {
-                        let got = foxhunt_gpu::dlssfg::ask(fg_ask);
-                        log_msg(&format!("[GPU-BRIDGE] DLSS-FG opt-in enabled: asked={fg_ask} active_generated={got} ({}x)", got + 1));
-                    } else {
-                        let _ = foxhunt_gpu::dlssfg::ask(0);
-                        log_msg("[GPU-BRIDGE] DLSS-FG: OFF (raw native rendered frames)");
-                    }
                 }
                 Err(why) => {
                     log_msg(&format!("[GPU-BRIDGE] DLSS unavailable: {why}"));
                     foxhunt_gpu::dlss::missing(foxhunt_gpu::dlss::DLSS, &why);
                 }
+            }
+            match foxhunt_gpu::fsr::prepare(foxhunt_gpu::ffx::Library::Amd) {
+                Ok(line) => {
+                    log_msg(&format!("[GPU-BRIDGE] FSR ready: {line}"));
+                }
+                Err(why) => {
+                    log_msg(&format!("[GPU-BRIDGE] FSR unavailable: {why}"));
+                    foxhunt_gpu::dlss::missing(foxhunt_gpu::dlss::FSR, &why);
+                }
+            }
+            // Apply explicit upscaler backend choice (auto = DLSS on NVIDIA, FSR on AMD).
+            let upscaler_req = std::env::var("FOXHUNT_UPSCALER")
+                .unwrap_or_else(|_| "auto".to_owned());
+            let upscaler_ask = match upscaler_req.trim().to_ascii_lowercase().as_str() {
+                "dlss" => Some(foxhunt_gpu::dlss::DLSS),
+                "fsr" | "fsr3" | "fsr4" => Some(foxhunt_gpu::dlss::FSR),
+                "own" | "taa2" | "taa" | "native" => Some(foxhunt_gpu::dlss::OWN),
+                _ => None,
+            };
+            foxhunt_gpu::dlss::ask_upscaler(upscaler_ask);
+
+            // Always prepare Frame Generation across DLSS-FG, AMD FSR 3.1 FG, and vendor-neutral MVFG.
+            for fg_line in foxhunt_gpu::dlssfg::prepare() {
+                log_msg(&format!("[GPU-BRIDGE] FrameGen: {fg_line}"));
+            }
+            let fg_backend_req = std::env::var("FOXHUNT_FG_BACKEND")
+                .unwrap_or_else(|_| "auto".to_owned());
+            let fg_backend_ask = match fg_backend_req.trim().to_ascii_lowercase().as_str() {
+                "dlss" => Some(1),
+                "fsr" => Some(2),
+                "mvfg" => Some(3),
+                _ => None,
+            };
+            foxhunt_gpu::dlssfg::ask_generator(fg_backend_ask);
+
+            // Frame Generation is strictly OFF by default (raw native rendered FPS).
+            // Opt-in only via explicit FOXHUNT_DLSS_FG=1..3 or the F10 Pause Menu.
+            let fg_ask: u32 = std::env::var("FOXHUNT_DLSS_FG")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            if fg_ask > 0 {
+                let got = foxhunt_gpu::dlssfg::ask(fg_ask);
+                log_msg(&format!(
+                    "[GPU-BRIDGE] FrameGen opt-in enabled: backend={fg_backend_req} asked={fg_ask} active_generated={got} ({}x)",
+                    got + 1
+                ));
+            } else {
+                let _ = foxhunt_gpu::dlssfg::ask(0);
+                log_msg("[GPU-BRIDGE] FrameGen: OFF (raw native rendered frames)");
             }
         }
         // DLSS Super Resolution scale (default 0.58 = Balanced for sharp high-FPS 1440p/1080p)
@@ -1194,4 +1246,17 @@ pub extern "C" fn ys_gpu_xg_create_texture_computer(
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(comp).cast()) };
     S_OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ys_gpu_pause_menu_register(
+    mouse_sens: Option<extern "C" fn(u32)>,
+    flush_saves: Option<extern "C" fn() -> u32>,
+) {
+    pause_menu::register_callbacks(mouse_sens, flush_saves);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ys_gpu_pause_menu_poll(actions: u32) -> u32 {
+    pause_menu::poll(actions)
 }

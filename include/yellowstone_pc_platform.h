@@ -88,6 +88,18 @@ uint64_t pc_platform_fast_core_mask();
 /// 0 = Keyboard/Mouse (no pad), 1 = Xbox/XInput, 2 = PlayStation DualSense/DS4.
 uint32_t pc_platform_detected_pad_kind();
 
+using PcPauseMenuPollFn = uint32_t (*)(uint32_t actions);
+/// Registers the GPU overlay pause-menu input poller (called each input frame).
+void pc_platform_set_pause_menu_poller(PcPauseMenuPollFn fn);
+
 } // namespace yellowstone::pc
+
+extern "C" {
+/// Live-updates mouse look sensitivity (value = sens * 100, e.g. 100 = 1.0x).
+void     pc_platform_set_mouse_sens(uint32_t sens_x100);
+/// Flushes all local XGameSave containers to disk and writes a safety backup snapshot.
+/// Returns the number of save blobs flushed.
+uint32_t pc_platform_flush_saves(void);
+}
 
 #endif // _WIN32

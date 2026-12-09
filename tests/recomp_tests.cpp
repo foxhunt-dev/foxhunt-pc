@@ -4,6 +4,7 @@
 #include "yellowstone_pc_presentation.h"
 #include "yellowstone_pc_bridge.h"
 #include "yellowstone_pc_audio.h"
+#include "yellowstone_pc_platform.h"
 #include "yellowstone_rage_hooks.h"
 #endif
 
@@ -1274,8 +1275,15 @@ void test_native_pc_boot_subsystems() {
             CHECK(reinterpret_cast<HRESULT(__stdcall*)(void*, AsyncBlk*)>(svt[29])(save_obj, &sub_ab) == S_OK);
             reinterpret_cast<void(__stdcall*)(void*, void*)>(svt[24])(save_obj, upd);
 
-            // Confirm atomic file persisted on disk!
-            CHECK(GetFileAttributesW(L"D:\\yellowstone\\recomp\\out\\pc_storage\\saves\\__unit_save_test__\\slot0") != INVALID_FILE_ATTRIBUTES);
+            // Confirm atomic file persisted on disk in portable `<exe_dir>\pc_storage\saves\`!
+            wchar_t self_path[MAX_PATH] = {};
+            GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+            std::wstring save_disk(self_path);
+            const size_t sl = save_disk.find_last_of(L"\\/");
+            if (sl != std::wstring::npos) save_disk.resize(sl + 1);
+            save_disk += L"pc_storage\\saves\\__unit_save_test__\\slot0";
+            CHECK(GetFileAttributesW(save_disk.c_str()) != INVALID_FILE_ATTRIBUTES);
+            CHECK(pc_platform_flush_saves() >= 1u);
 
             // Async read back
             AsyncBlk rd_ab{};

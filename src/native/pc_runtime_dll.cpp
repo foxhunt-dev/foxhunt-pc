@@ -896,12 +896,36 @@ static void ensure_gpu_bridge_initialized() {
         pc_dstorage_set_mips_hooks(
             &ys_gpu_mips_destination,
             &ys_gpu_mips_landed);
-        const char* shader_cache = "D:\\yellowstone\\recomp\\out\\pc_storage\\shaders";
-        const DWORD v2_attrs = GetFileAttributesA("D:\\yellowstone\\foxhunt_cache_v2\\shaders");
-        if (v2_attrs != INVALID_FILE_ATTRIBUTES && (v2_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            shader_cache = "D:\\yellowstone\\foxhunt_cache_v2\\shaders";
-            boot_logf("[GPU-BRIDGE] Using full pre-compiled shader/PSO cache: D:\\yellowstone\\foxhunt_cache_v2");
+        // Portable shader cache path: prefer env FOXHUNT_SHADER_CACHE, then local D:\yellowstone\foxhunt_cache_v2
+        // if present on dev machine, else portable `<dll_dir>\pc_storage\shaders`.
+        std::string shader_cache_str;
+        char env_cache[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("FOXHUNT_SHADER_CACHE", env_cache, sizeof(env_cache)) > 0 && env_cache[0] != '\0') {
+            shader_cache_str = env_cache;
+            boot_logf("[GPU-BRIDGE] Using FOXHUNT_SHADER_CACHE: %s", shader_cache_str.c_str());
+        } else {
+            const DWORD v2_attrs = GetFileAttributesA("D:\\yellowstone\\foxhunt_cache_v2\\shaders");
+            if (v2_attrs != INVALID_FILE_ATTRIBUTES && (v2_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                shader_cache_str = "D:\\yellowstone\\foxhunt_cache_v2\\shaders";
+                boot_logf("[GPU-BRIDGE] Using full pre-compiled shader/PSO cache: D:\\yellowstone\\foxhunt_cache_v2");
+            } else {
+                char dll_path[MAX_PATH] = {};
+                HMODULE self_mod = nullptr;
+                GetModuleHandleExA(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCSTR>(&ensure_gpu_bridge_initialized),
+                    &self_mod);
+                const DWORD n = GetModuleFileNameA(self_mod, dll_path, MAX_PATH);
+                std::string dir = (n > 0) ? std::string(dll_path, n) : std::string();
+                const size_t slash = dir.find_last_of("\\/");
+                if (slash != std::string::npos) dir.resize(slash + 1);
+                shader_cache_str = dir + "pc_storage\\shaders";
+                CreateDirectoryA((dir + "pc_storage").c_str(), nullptr);
+                CreateDirectoryA(shader_cache_str.c_str(), nullptr);
+                boot_logf("[GPU-BRIDGE] Using portable shader/PSO cache: %s", shader_cache_str.c_str());
+            }
         }
+        const char* shader_cache = shader_cache_str.c_str();
         ys_gpu_bridge_init(
             shader_cache,
             &XMemAlloc,
@@ -914,6 +938,8 @@ static void ensure_gpu_bridge_initialized() {
             ucfg.vram_cap_bytes,
             ucfg.texture_drop,
             ucfg.vsync ? 0u : ucfg.fps_cap);
+        ys_gpu_pause_menu_register(&pc_platform_set_mouse_sens, &pc_platform_flush_saves);
+        pc_platform_set_pause_menu_poller(&ys_gpu_pause_menu_poll);
         if (g_host_base != 0) {
             // Feed RAGE 1.0.2.1's 30s watchdog heartbeat (host+0x71B6338) during cold shader compilation.
             ys_gpu_feed_watchdog_at(g_host_base + 0x71B6338ULL);
@@ -1531,7 +1557,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
             ys_gpu_perf_stats(&gp);
             boot_logf("[BOOT] Discovered %zu .recomp trampolines; installed %u GPU perf + %u RAGE hooks (%u total); DXR BVH=%u; Prompts=%u; %u LoadLibrary IAT hooks",
                       disp->discovered_slot_count(), n_gpu_hooks, n_rage_hooks, n_gpu_hooks + n_rage_hooks, gp.bvh_hooked, prompt_hooked, ll_hooks);
-            boot_logf("[BOOT] In-Game Teleport Benchmark Hotkeys: F9=Cycle Open-World Spots | F10=Warp to Map Waypoint | F11=Auto-Tour");
+            boot_logf("[BOOT] Hotkeys: F10 or L1+R1+Options=Settings Menu (Live + Save&Restart) | F3=HUD | F8=Mouse-Look | F6=Waypoint Warp | F9=Spot | F11=Tour");
             g_hooks = std::move(disp);
         }
     } else if (reason == DLL_PROCESS_DETACH) {

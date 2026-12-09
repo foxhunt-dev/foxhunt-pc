@@ -23,8 +23,11 @@ namespace yellowstone::pc {
 
 namespace {
 
-std::atomic<PlatformLogFn> g_log_fn{nullptr};
-HMODULE                    g_self_module = nullptr;
+std::atomic<PlatformLogFn>      g_log_fn{nullptr};
+std::atomic<PcPauseMenuPollFn>  g_pause_menu_poll_fn{nullptr};
+std::atomic<uint32_t>           g_mouse_sens_x100{0u};
+std::atomic<bool>               g_pause_menu_release_mouse{false};
+HMODULE                         g_self_module = nullptr;
 
 void plat_logf(const char* fmt, ...) {
     PlatformLogFn fn = g_log_fn.load(std::memory_order_acquire);
@@ -1738,21 +1741,23 @@ GiPadState gi_sample_pad_locked(const std::vector<GiKeyState>& keys, uint64_t no
         return g_ps_hid.connected;
     }();
 
-    // Native PC Mouse-Look toggle (F8 toggles cursor lock on/off; automatically releases on Alt-Tab / Esc).
+    // Native PC Mouse-Look toggle (F8 toggles cursor lock on/off; automatically releases on Alt-Tab / Esc / F10 menu).
     static bool s_mouse_look = false;
     static bool s_f8_prev = false;
-    static float s_mouse_sens = []() -> float {
+    static const uint32_t s_env_mouse_sens_x100 = []() -> uint32_t {
         char buf[32] = {};
         if (GetEnvironmentVariableA("YS_MOUSE_SENS", buf, sizeof(buf)) > 0) {
             const float v = std::strtof(buf, nullptr);
-            if (v >= 0.1f && v <= 10.0f) return v;
+            if (v >= 0.1f && v <= 10.0f) return static_cast<uint32_t>(v * 100.0f + 0.5f);
         }
-        return 1.0f;
+        return 100u;
     }();
+    const uint32_t live_sens_x100 = g_mouse_sens_x100.load(std::memory_order_relaxed);
+    const float s_mouse_sens = static_cast<float>(live_sens_x100 > 0u ? live_sens_x100 : s_env_mouse_sens_x100) * 0.01f;
     static float s_smooth_mx = 0.0f;
     static float s_smooth_my = 0.0f;
 
-    if (!focused) {
+    if (!focused || g_pause_menu_release_mouse.exchange(false, std::memory_order_acq_rel)) {
         if (s_mouse_look) {
             s_mouse_look = false;
             ClipCursor(nullptr);
@@ -1909,8 +1914,45 @@ void gi_poll_if_due_locked() {
     }
     g_gi.last_poll_us = now;
 
-    const std::vector<GiKeyState> keys = gi_sample_keys();
-    const GiPadState              pad  = gi_sample_pad_locked(keys, now);
+    std::vector<GiKeyState> keys = gi_sample_keys();
+    GiPadState              pad  = gi_sample_pad_locked(keys, now);
+
+    // Poll our in-game Pause & Settings Menu (`F10` or Controller `L1+R1+Options` / `LB+RB+Menu`).
+    // When the menu is open (or swallowing button release after close), suppress game pad/key input
+    // so navigating settings never moves the character or triggers game buttons behind the overlay.
+    if (PcPauseMenuPollFn poll_fn = g_pause_menu_poll_fn.load(std::memory_order_acquire)) {
+        auto has_key = [&](uint8_t vk) -> bool {
+            for (const auto& k : keys) {
+                if (k.virtual_key == vk) return true;
+            }
+            return false;
+        };
+        constexpr uint32_t kActUp         = 1u << 0;
+        constexpr uint32_t kActDown       = 1u << 1;
+        constexpr uint32_t kActLeft       = 1u << 2;
+        constexpr uint32_t kActRight      = 1u << 3;
+        constexpr uint32_t kActConfirm    = 1u << 4;
+        constexpr uint32_t kActBack       = 1u << 5;
+        constexpr uint32_t kActToggle     = 1u << 6;
+        constexpr uint32_t kActRestartKey = 1u << 7;
+
+        uint32_t actions = 0u;
+        const bool pad_combo = (pad.buttons & (kGiBtnLB | kGiBtnRB | kGiBtnMenu)) == (kGiBtnLB | kGiBtnRB | kGiBtnMenu);
+        if (has_key(VK_F10) || pad_combo)                                         actions |= kActToggle;
+        if (has_key(VK_UP)    || (pad.buttons & kGiBtnUp)    || pad.left_y >  0.55f) actions |= kActUp;
+        if (has_key(VK_DOWN)  || (pad.buttons & kGiBtnDown)  || pad.left_y < -0.55f) actions |= kActDown;
+        if (has_key(VK_LEFT)  || (pad.buttons & kGiBtnLeft)  || pad.left_x < -0.55f) actions |= kActLeft;
+        if (has_key(VK_RIGHT) || (pad.buttons & kGiBtnRight) || pad.left_x >  0.55f) actions |= kActRight;
+        if (has_key(VK_RETURN) || has_key(VK_SPACE) || (pad.buttons & kGiBtnA))   actions |= kActConfirm;
+        if (has_key(VK_ESCAPE) || has_key(VK_BACK)  || (pad.buttons & kGiBtnB))   actions |= kActBack;
+        if (has_key('R') || (pad.buttons & kGiBtnY))                              actions |= kActRestartKey;
+
+        if (poll_fn(actions) != 0u) {
+            g_pause_menu_release_mouse.store(true, std::memory_order_release);
+            pad = GiPadState{};
+            keys.clear();
+        }
+    }
 
     // Update Gamepad reading if first or changed
     bool pad_changed = g_gi.history[0].empty();
@@ -3067,13 +3109,31 @@ static void save_delete_container_disk(const std::wstring& root, const std::stri
     std::filesystem::remove_all(cdir, ec);
 }
 
+static std::wstring pc_storage_dir_w() {
+    const std::string& utf8 = pc_storage_dir();
+    if (utf8.empty()) return L"pc_storage\\";
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+    if (n <= 1) return L"pc_storage\\";
+    std::wstring out(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, out.data(), n);
+    return out;
+}
+
+static std::wstring pc_saves_dir_w() {
+    std::wstring root = pc_storage_dir_w();
+    if (!root.empty() && root.back() != L'\\') root.push_back(L'\\');
+    CreateDirectoryW(root.c_str(), nullptr);
+    root += L"saves";
+    CreateDirectoryW(root.c_str(), nullptr);
+    return root;
+}
+
 HRESULT __stdcall save_init_provider_cb(uint32_t op, const PcAsyncProviderData* d) {
     if (op == 0u) {
         pc_async_complete_impl(d->async, S_OK, sizeof(void*));
     } else if (op == 2u && d->buffer && d->buffer_size >= sizeof(void*)) {
-        auto* p = new PcSaveProvider{L"D:\\yellowstone\\recomp\\out\\pc_storage\\saves"};
-        CreateDirectoryW(L"D:\\yellowstone\\recomp\\out\\pc_storage", nullptr);
-        CreateDirectoryW(p->root.c_str(), nullptr);
+        const std::wstring saves = pc_saves_dir_w();
+        auto* p = new PcSaveProvider{saves};
         {
             std::lock_guard<std::mutex> lk(g_save_mtx);
             save_load_disk_locked(p->root);
@@ -3113,7 +3173,7 @@ HRESULT __stdcall save_noop_async_cb(uint32_t op, const PcAsyncProviderData* d) 
 }
 HRESULT __stdcall save_delete_async(const PlatObject*, void* prov, const char* name, PcAsyncBlock* blk) {
     if (name) {
-        std::wstring root = L"D:\\yellowstone\\recomp\\out\\pc_storage\\saves";
+        std::wstring root = pc_saves_dir_w();
         if (prov) root = static_cast<const PcSaveProvider*>(prov)->root;
         {
             std::lock_guard<std::mutex> lk(g_save_mtx);
@@ -3495,8 +3555,9 @@ std::wstring pc_platform_translate_path_w(const wchar_t* path) {
             return root + rest;
         }
         if (drive == L'T' || drive == L'S' || drive == L'X') {
-            // Temporary / scratch / persistent local storage -> writable PC folder inside out\pc_storage
-            std::wstring root = L"D:\\yellowstone\\recomp\\out\\pc_storage\\";
+            // Temporary / scratch / persistent local storage -> portable writable folder beside yellowstone_pc.dll
+            std::wstring root = pc_storage_dir_w();
+            if (!root.empty() && root.back() != L'\\') root.push_back(L'\\');
             CreateDirectoryW(root.c_str(), nullptr);
             return root + rest;
         }
@@ -3504,6 +3565,36 @@ std::wstring pc_platform_translate_path_w(const wchar_t* path) {
     return s;
 }
 
+void pc_platform_set_pause_menu_poller(PcPauseMenuPollFn fn) {
+    g_pause_menu_poll_fn.store(fn, std::memory_order_release);
+}
+
 } // namespace yellowstone::pc
+
+extern "C" void pc_platform_set_mouse_sens(uint32_t sens_x100) {
+    const uint32_t clamped = std::clamp(sens_x100, 10u, 1000u);
+    yellowstone::pc::g_mouse_sens_x100.store(clamped, std::memory_order_relaxed);
+    yellowstone::pc::plat_logf("[INPUT] Live mouse sensitivity updated to %.2fx", static_cast<double>(clamped) * 0.01);
+}
+
+extern "C" uint32_t pc_platform_flush_saves(void) {
+    using namespace yellowstone::pc;
+    const std::wstring saves_root  = pc_saves_dir_w();
+    const std::wstring backup_root = pc_storage_dir_w() + L"\\saves_backup\\latest";
+    uint32_t flushed = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_save_mtx);
+        save_load_disk_locked(saves_root);
+        for (const auto& [cname, blobs] : g_save_store) {
+            for (const auto& [bname, data] : blobs) {
+                save_write_blob_disk(saves_root, cname, bname, data);
+                save_write_blob_disk(backup_root, cname, bname, data);
+                ++flushed;
+            }
+        }
+    }
+    plat_logf("[SAVE] Flushed %u save blob(s) to disk + backup snapshot before restart", flushed);
+    return flushed;
+}
 
 #endif // _WIN32

@@ -66,6 +66,22 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 12 — `2026-12-09` · Full AMD Radeon + NVIDIA RTX Compatibility, In-Game Pause & Settings Menu (Live Apply + Save & Restart) & Classic Obsidian `wgpu` Launcher
+- **Full AMD Radeon (RX 6000/7000/9000 · RDNA2/3/4) + NVIDIA RTX Compatibility (`gpu_engine`, `gpu_bridge`, `pc_platform.cpp`, `pc_runtime_dll.cpp`):**
+  - Bundled official AMD FidelityFX SDK DX12 binaries (`fsr/amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) alongside NVIDIA NGX DLSS 4 (`dlss/`) with automatic fallback discovery in `gpu_engine/src/ffx.rs` and `gpu_bridge/src/lib.rs`.
+  - Updated `gpu_bridge` initialization to prepare **both** NVIDIA DLSS 4 and AMD FSR 3.1/4 + AMD FSR 3.1 Frame Generation + vendor-neutral MVFG simultaneously (independent of NVIDIA availability), respecting `FOXHUNT_UPSCALER=auto|dlss|fsr|own` and `FOXHUNT_FG_BACKEND=auto|dlss|fsr|mvfg` (with Frame Gen strictly OFF by default).
+  - Eliminated all remaining hardcoded developer paths (`D:\yellowstone\recomp\out\pc_storage\`) from `pc_platform.cpp` and `pc_runtime_dll.cpp` so saves, save backups, shader caches, and PSO caches resolve dynamically relative to `yellowstone_pc.dll` on any drive or PC.
+- **In-Game Pause & Settings Menu (`F10` / Controller `L1+R1+Options` / `LB+RB+Menu`) with Automatic Save Game & Restart (`gpu_bridge/src/pause_menu.rs`, `pc_platform.cpp`, `launcher/src/main.rs`):**
+  - Built a full interactive GPU-overlay settings menu rendered over both NVIDIA DLSS and AMD FSR frames, suppressing gameplay input while open.
+  - **10 `[LIVE]` settings apply immediately** without restarting: Upscaler Backend (Auto / DLSS 4 / AMD FSR 3.1/4 / Native TAA), Upscaler Quality, DLSS Preset (M/K/E), HDR Sharpening, Frame Generation (Off / 2x–4x), Frame Gen Engine (Auto / DLSS / FSR / MVFG), NVIDIA Reflex, Texture Mip Detail, Mouse-Look Sensitivity, and Telemetry HUD (`F3`).
+  - **7 `[RESTART]` settings** (Resolution, Display Mode, Console Fidelity, Engine Preset, Button Prompts, FPS Cap, VSync) immediately persist to `yellowstone_launcher.json` and activate **`[ SAVE GAME & RESTART NOW ]`** (or press `R` / Triangle / `Y`), which flushes all in-memory `XGameSave` containers to disk, writes a safety backup snapshot to `pc_storage/saves_backup/latest/`, saves the D3D12 pipeline cache, spawns `YellowstoneLauncher.exe --relaunch <pid>`, and cleanly exits so the game restarts automatically with the new configuration.
+  - Moved GPS Waypoint Teleport hotkey from `F10` -> `F6` so `F10` cleanly owns the Settings Menu.
+- **Classic Obsidian & Sunset-Copper `wgpu` Desktop Launcher Redesign (`launcher/`):**
+  - Ported the frameless sharp-corner (`DwmSetWindowAttribute`) obsidian & sunset-copper `wgpu` launcher architecture with the animated Vice sunset skyline + swaying palms WGSL hero shader, 14-polygon geometric emblem, copper gradient progress bar, and 6 sidebar tabs (**Overview**, **Graphics**, **Controls**, **Shader cache**, **Game files**, **About**).
+  - Added automatic GPU vendor detection (AMD Radeon vs NVIDIA RTX), one-click hardware presets (`RTX 5090/4090`, `RTX 3090`, `AMD RX 7900/9070 XT`, `AMD RX 7800/6800 XT`, `1080p High-FPS`), AMD FSR 3.1/4 & FG selectors, NVIDIA-only 2048 MiB DRS Shader Heap button (hidden on AMD GPUs in favor of `AMD FidelityFX FSR 3.1/4 Ready`), live offline GFX10->DXIL shader precompiler, and `--relaunch <pid>` CLI support.
+- **Shipped Universal Portable AVX2 Package (`dist/Yellowstone-PC-Portable.zip` + refreshed `dist/Yellowstone-PC-RTX3090.zip`):**
+  - Portable `x86-64-v3` (AVX2) build bundling both `fsr\` (AMD) and `dlss\` (NVIDIA) + `D3D12\` Agility SDK `1.620.2` + `shader-replace\`, verified **`ZERO_GAME_FILES_AUDIT=PASS`**.
+
 ### Entry 11 — `2026-12-09` · Dual-CCD1/E-Core Background PSO Isolation & DXIL Scalar-to-Vector `rawBufferLoad` Coalescing
 - **Dual-CCD1 / E-Core Background Worker Isolation (`gpu_bridge/src/lib.rs`):**
   - Wired `foxhunt_gpu::on_background_thread` and `foxhunt_gpu::set_background_core_count` inside `ys_gpu_set_frame_thread_mask` using the complement process affinity mask (`bg_mask = proc_mask & !fast_mask`).
