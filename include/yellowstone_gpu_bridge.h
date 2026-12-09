@@ -88,6 +88,8 @@ HRESULT  ys_gpu_xg_create_texture_computer(const void* desc, void** out_computer
 
 void     ys_gpu_pause_menu_register(void (*mouse_sens_cb)(uint32_t), uint32_t (*flush_saves_cb)(void));
 uint32_t ys_gpu_pause_menu_poll(uint32_t actions);
+void     ys_gpu_rage_settings_on_apply(void* settings_block);
+void     ys_gpu_rage_settings_on_needs_update(uintptr_t manager);
 
 } // extern "C"
 #endif // _WIN32

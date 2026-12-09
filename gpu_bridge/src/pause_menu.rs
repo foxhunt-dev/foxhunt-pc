@@ -9,6 +9,7 @@
 //!   triggers a clean backup snapshot, spawns `YellowstoneLauncher.exe --relaunch <pid>`,
 //!   and cleanly exits so the game restarts automatically with the new settings applied.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -26,6 +27,8 @@ pub const ACT_CONFIRM: u32 = 1 << 4;
 pub const ACT_BACK: u32 = 1 << 5;
 pub const ACT_TOGGLE: u32 = 1 << 6;
 pub const ACT_RESTART_KEY: u32 = 1 << 7;
+pub const ACT_PREV_PAGE: u32 = 1 << 8;
+pub const ACT_NEXT_PAGE: u32 = 1 << 9;
 
 const COLUMNS: u16 = 74;
 const REPEAT_AFTER: Duration = Duration::from_millis(320);
@@ -76,6 +79,8 @@ struct SavedConfig {
     fg_multiplier: u32,
     fg_backend: String,
     reflex: String,
+    #[serde(default)]
+    engine: BTreeMap<String, f64>,
 }
 
 impl Default for SavedConfig {
@@ -102,6 +107,7 @@ impl Default for SavedConfig {
             fg_multiplier: 2,
             fg_backend: "Auto".to_owned(),
             reflex: "Off".to_owned(),
+            engine: BTreeMap::new(),
         }
     }
 }
@@ -116,7 +122,7 @@ fn config_path() -> PathBuf {
 fn load_config_with_env() -> SavedConfig {
     let mut cfg = std::fs::read_to_string(config_path())
         .ok()
-        .and_then(|s| serde_json::from_str::<SavedConfig>(&s).ok())
+        .and_then(|s| serde_json::from_str::<SavedConfig>(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default();
 
     // Sync active launch environment overrides so the menu reflects the exact live session.
@@ -236,7 +242,8 @@ fn load_config_with_env() -> SavedConfig {
     cfg
 }
 
-fn save_config(cfg: &SavedConfig) -> Result<(), String> {
+fn save_config(cfg: &mut SavedConfig) -> Result<(), String> {
+    cfg.engine = crate::rage_settings::snapshot_overrides();
     let path = config_path();
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
@@ -250,49 +257,110 @@ fn save_config(cfg: &SavedConfig) -> Result<(), String> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
-    // Live settings
+    // Tab 0: Display, Upscaling & Runtime
     UpscalerBackend,
     UpscalerQuality,
     DlssPreset,
     Sharpening,
+    Exposure,
     FrameGen,
     FrameGenBackend,
     Reflex,
     TextureDetail,
+    FpsCap,
     MouseSens,
     Hud,
-    // Restart-required settings
+    // Boot-time restart-required settings
     Resolution,
     DisplayMode,
     ConsoleMode,
-    GraphicsProfile,
     ButtonPrompts,
-    FpsCap,
     Vsync,
+    // Tab 1: Native RAGE 0x6F8 Engine Graphics (Live / In-Engine Frame Reset)
+    Engine(&'static str),
+    ResetEngineDefaults,
     // Actions
     SaveAndRestart,
     Resume,
 }
 
-const ITEMS: &[Item] = &[
+struct EngineRow {
+    key: &'static str,
+    label: &'static str,
+    choices: &'static [(&'static str, f64)],
+    is_reset: bool,
+}
+
+const QUAL4: &[(&str, f64)] = &[("Low", 0.0), ("Medium", 1.0), ("High", 2.0), ("Ultra", 3.0)];
+const BOOL2: &[(&str, f64)] = &[("Off", 0.0), ("On", 1.0)];
+const LOD_SCALE: &[(&str, f64)] = &[
+    ("0.25x", 0.25),
+    ("0.50x", 0.50),
+    ("0.75x", 0.75),
+    ("1.0x", 1.0),
+    ("1.5x", 1.5),
+    ("2.0x", 2.0),
+];
+
+const ENGINE_ROWS: &[EngineRow] = &[
+    EngineRow { key: "volumetrics_quality", label: "Volumetrics (Fog/Shafts)", choices: QUAL4, is_reset: false },
+    EngineRow { key: "rt_directional_shadows", label: "RT Sun Shadows", choices: QUAL4, is_reset: false },
+    EngineRow { key: "rt_local_shadows", label: "RT Local Shadows", choices: QUAL4, is_reset: false },
+    EngineRow { key: "rt_dynamic_shadows", label: "RT Dynamic Shadows", choices: BOOL2, is_reset: false },
+    EngineRow { key: "vrs_enabled", label: "Variable-Rate Shading", choices: BOOL2, is_reset: false },
+    EngineRow { key: "async_compute_enabled", label: "Async Compute", choices: BOOL2, is_reset: false },
+    EngineRow { key: "directional_shadow_quality", label: "Sun Shadow Quality", choices: QUAL4, is_reset: true },
+    EngineRow { key: "global_illumination_quality", label: "Global Illumination", choices: QUAL4, is_reset: true },
+    EngineRow { key: "reflection_quality", label: "Reflection Quality", choices: QUAL4, is_reset: true },
+    EngineRow { key: "shadow_soft_shadows", label: "Soft Shadows", choices: QUAL4, is_reset: true },
+    EngineRow { key: "lighting_quality", label: "Lighting Quality", choices: QUAL4, is_reset: false },
+    EngineRow { key: "water_quality", label: "Water Quality", choices: QUAL4, is_reset: false },
+    EngineRow { key: "particle_quality", label: "Particle Quality", choices: QUAL4, is_reset: false },
+    EngineRow { key: "grass_lod", label: "Grass Detail Distance", choices: LOD_SCALE, is_reset: false },
+    EngineRow { key: "lod_scale", label: "Object LOD Distance", choices: LOD_SCALE, is_reset: false },
+    EngineRow { key: "motion_blur", label: "Motion Blur", choices: BOOL2, is_reset: true },
+];
+
+const TAB0_ITEMS: &[Item] = &[
     Item::UpscalerBackend,
     Item::UpscalerQuality,
     Item::DlssPreset,
     Item::Sharpening,
+    Item::Exposure,
     Item::FrameGen,
     Item::FrameGenBackend,
     Item::Reflex,
     Item::TextureDetail,
+    Item::FpsCap,
     Item::MouseSens,
     Item::Hud,
     Item::Resolution,
     Item::DisplayMode,
     Item::ConsoleMode,
-    Item::GraphicsProfile,
     Item::ButtonPrompts,
-    Item::FpsCap,
     Item::Vsync,
     Item::SaveAndRestart,
+    Item::Resume,
+];
+
+const TAB1_ITEMS: &[Item] = &[
+    Item::Engine("volumetrics_quality"),
+    Item::Engine("rt_directional_shadows"),
+    Item::Engine("rt_local_shadows"),
+    Item::Engine("rt_dynamic_shadows"),
+    Item::Engine("vrs_enabled"),
+    Item::Engine("async_compute_enabled"),
+    Item::Engine("directional_shadow_quality"),
+    Item::Engine("global_illumination_quality"),
+    Item::Engine("reflection_quality"),
+    Item::Engine("shadow_soft_shadows"),
+    Item::Engine("lighting_quality"),
+    Item::Engine("water_quality"),
+    Item::Engine("particle_quality"),
+    Item::Engine("grass_lod"),
+    Item::Engine("lod_scale"),
+    Item::Engine("motion_blur"),
+    Item::ResetEngineDefaults,
     Item::Resume,
 ];
 
@@ -302,14 +370,17 @@ const RESOLUTIONS: &[(u32, u32)] = &[
     (3440, 1440),
     (3840, 2160),
 ];
-const FPS_CAPS: &[u32] = &[60, 90, 120, 144, 0];
+const FPS_CAPS: &[u32] = &[30, 40, 60, 90, 120];
+const EXPOSURES: &[f64] = &[-1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5];
 
 struct MenuState {
     initialized: bool,
     open: bool,
     swallow: bool,
+    tab: usize,
     cursor: usize,
     scroll: usize,
+    exposure_idx: usize,
     held: u32,
     repeat: Option<(u32, Instant)>,
     cfg: SavedConfig,
@@ -318,14 +389,22 @@ struct MenuState {
     status_note: String,
 }
 
+impl MenuState {
+    fn active_items(&self) -> &'static [Item] {
+        if self.tab == 0 { TAB0_ITEMS } else { TAB1_ITEMS }
+    }
+}
+
 impl Default for MenuState {
     fn default() -> Self {
         Self {
             initialized: false,
             open: false,
             swallow: false,
+            tab: 0,
             cursor: 0,
             scroll: 0,
+            exposure_idx: 4, // 0.0 EV
             held: 0,
             repeat: None,
             cfg: SavedConfig::default(),
@@ -392,6 +471,13 @@ fn step_item(st: &mut MenuState, item: Item, delta: i32) {
             st.cfg.sharpness = pct as f32 / 100.0;
             foxhunt_gpu::sharpen::ask(f64::from(st.cfg.sharpness));
             st.status_note = format!("HDR Sharpening set to {pct}% (live)");
+        }
+        Item::Exposure => {
+            let next = (st.exposure_idx as i32 + delta).clamp(0, (EXPOSURES.len() - 1) as i32) as usize;
+            st.exposure_idx = next;
+            let ev = EXPOSURES[next];
+            foxhunt_gpu::planes::ask_exposure(ev);
+            st.status_note = format!("Live Exposure set to {ev:+.2} EV");
         }
         Item::FrameGen => {
             let cur = if !st.cfg.frame_gen {
@@ -496,14 +582,6 @@ fn step_item(st: &mut MenuState, item: Item, delta: i32) {
             };
             mark_restart(st, "Console Profile");
         }
-        Item::GraphicsProfile => {
-            let opts = ["Ultra", "High", "Medium"];
-            let idx = opts.iter().position(|&x| x == st.cfg.graphics_profile).unwrap_or(0);
-            let next = ((idx as i32 + delta).rem_euclid(opts.len() as i32)) as usize;
-            st.cfg.graphics_profile = opts[next].to_owned();
-            foxhunt_gpu::cardmem::ask_texture_drop(next as u32);
-            mark_restart(st, "Graphics Profile");
-        }
         Item::ButtonPrompts => {
             let opts = ["Auto", "PlayStation", "Keyboard", "Xbox"];
             let idx = opts.iter().position(|&x| x == st.cfg.prompt_style).unwrap_or(0);
@@ -512,19 +590,62 @@ fn step_item(st: &mut MenuState, item: Item, delta: i32) {
             mark_restart(st, "Button Prompts");
         }
         Item::FpsCap => {
-            let idx = FPS_CAPS.iter().position(|&c| c == st.cfg.fps_cap).unwrap_or(2);
+            let idx = FPS_CAPS.iter().position(|&c| c == st.cfg.fps_cap).unwrap_or(4);
             let next = ((idx as i32 + delta).rem_euclid(FPS_CAPS.len() as i32)) as usize;
             st.cfg.fps_cap = FPS_CAPS[next];
-            mark_restart(st, "FPS Cap");
+            let (live, _) = crate::rage_settings::set_override("frame_rate", Some(f64::from(st.cfg.fps_cap)));
+            if live {
+                st.status_note = format!("RAGE Frame-Rate Cap set to {} FPS (live)", st.cfg.fps_cap);
+            } else {
+                mark_restart(st, "FPS Cap");
+            }
         }
         Item::Vsync => {
             st.cfg.vsync = !st.cfg.vsync;
             mark_restart(st, "VSync");
         }
+        Item::Engine(key) => {
+            if let Some(row) = ENGINE_ROWS.iter().find(|r| r.key == key) {
+                // Index 0 = Title Default (None), 1..=choices.len() = explicit choice
+                let total = row.choices.len() + 1;
+                let cur_idx = match crate::rage_settings::get_override(key) {
+                    None => 0usize,
+                    Some(v) => row
+                        .choices
+                        .iter()
+                        .position(|&(_, cv)| (cv - v).abs() < 1e-4)
+                        .map_or(0, |i| i + 1),
+                };
+                let next_idx = ((cur_idx as i32 + delta).rem_euclid(total as i32)) as usize;
+                let (val_opt, val_name) = if next_idx == 0 {
+                    (None, "Title Default")
+                } else {
+                    let (lbl, v) = row.choices[next_idx - 1];
+                    (Some(v), lbl)
+                };
+                let (live, is_reset) = crate::rage_settings::set_override(key, val_opt);
+                st.status_note = if live {
+                    if is_reset {
+                        format!("{}: {val_name} -> triggering RAGE live frame reset", row.label)
+                    } else {
+                        format!("{}: {val_name} applied live via RAGE SettingsManager", row.label)
+                    }
+                } else {
+                    mark_restart(st, row.label);
+                    format!("{}: {val_name} saved for next start", row.label)
+                };
+            }
+        }
+        Item::ResetEngineDefaults => {
+            for row in ENGINE_ROWS {
+                let _ = crate::rage_settings::set_override(row.key, None);
+            }
+            st.status_note = "All native RAGE engine graphics reset to Title Default (live)".to_owned();
+        }
         Item::SaveAndRestart | Item::Resume => {}
     }
     st.cfg.preset = "Custom".to_owned();
-    let _ = save_config(&st.cfg);
+    let _ = save_config(&mut st.cfg);
 }
 
 fn trigger_save_and_restart(st: &mut MenuState) {
@@ -535,7 +656,7 @@ fn trigger_save_and_restart(st: &mut MenuState) {
     render_panel(st);
 
     // 1. Persist settings to yellowstone_launcher.json
-    let _ = save_config(&st.cfg);
+    let _ = save_config(&mut st.cfg);
     // 2. Flush all local XGameSave containers + create backup snapshot on disk
     if let Some(flush) = FLUSH_SAVES_CB.get() {
         let count = flush();
@@ -625,6 +746,12 @@ fn item_display(st: &MenuState, item: Item) -> (&'static str, String, &'static s
             "LIVE",
             Tone::Now,
         ),
+        Item::Exposure => (
+            "Exposure (EV)",
+            format!("{:+.2} EV", EXPOSURES[st.exposure_idx]),
+            "LIVE",
+            Tone::Now,
+        ),
         Item::FrameGen => {
             let val = if !st.cfg.frame_gen {
                 "Off (Raw FPS)".to_owned()
@@ -691,12 +818,6 @@ fn item_display(st: &MenuState, item: Item) -> (&'static str, String, &'static s
             "RESTART",
             Tone::Later,
         ),
-        Item::GraphicsProfile => (
-            "Engine Preset",
-            st.cfg.graphics_profile.clone(),
-            "RESTART",
-            Tone::Later,
-        ),
         Item::ButtonPrompts => (
             "Button Prompts",
             st.cfg.prompt_style.clone(),
@@ -704,20 +825,54 @@ fn item_display(st: &MenuState, item: Item) -> (&'static str, String, &'static s
             Tone::Later,
         ),
         Item::FpsCap => (
-            "FPS Cap",
-            if st.cfg.fps_cap == 0 {
-                "Unlimited".to_owned()
-            } else {
-                format!("{} FPS", st.cfg.fps_cap)
-            },
-            "RESTART",
-            Tone::Later,
+            "Frame-Rate Cap",
+            format!("{} FPS", st.cfg.fps_cap),
+            if crate::rage_settings::is_live() { "LIVE" } else { "RESTART" },
+            if crate::rage_settings::is_live() { Tone::Now } else { Tone::Later },
         ),
         Item::Vsync => (
             "VSync",
             if st.cfg.vsync { "On" } else { "Off" }.to_owned(),
             "RESTART",
             Tone::Later,
+        ),
+        Item::Engine(key) => {
+            if let Some(row) = ENGINE_ROWS.iter().find(|r| r.key == key) {
+                let val_str = match crate::rage_settings::get_override(key) {
+                    Some(v) => row
+                        .choices
+                        .iter()
+                        .find(|&&(_, cv)| (cv - v).abs() < 1e-4)
+                        .map_or_else(|| format!("{v:.2}"), |&(lbl, _)| lbl.to_owned()),
+                    None => match crate::rage_settings::get_title_default(key) {
+                        Some(tv) => {
+                            let tlbl = row
+                                .choices
+                                .iter()
+                                .find(|&&(_, cv)| (cv - tv).abs() < 1e-4)
+                                .map_or_else(|| format!("{tv:.1}"), |&(lbl, _)| lbl.to_owned());
+                            format!("Title ({tlbl})")
+                        }
+                        None => "Title Default".to_owned(),
+                    },
+                };
+                let (tag, tone) = if !crate::rage_settings::is_live() {
+                    ("RESTART", Tone::Later)
+                } else if row.is_reset {
+                    ("RESET", Tone::Value)
+                } else {
+                    ("LIVE", Tone::Now)
+                };
+                (row.label, val_str, tag, tone)
+            } else {
+                (key, "?".to_owned(), "LIVE", Tone::Dim)
+            }
+        }
+        Item::ResetEngineDefaults => (
+            "Reset Engine to Title Defaults",
+            "Enter / Cross / A".to_owned(),
+            "LIVE",
+            Tone::Value,
         ),
         Item::SaveAndRestart => (
             if st.needs_restart {
@@ -765,20 +920,34 @@ fn render_panel(st: &MenuState) {
             },
         ],
     });
+    let tab_bar = if st.tab == 0 {
+        "[1/2 DISPLAY & UPSCALING]   2/2 RAGE ENGINE GRAPHICS   (Tab / L1 / R1)"
+    } else {
+        " 1/2 DISPLAY & UPSCALING   [2/2 RAGE ENGINE GRAPHICS]  (Tab / L1 / R1)"
+    };
     rows.push(Row {
         band: Band::Plain,
         spans: vec![Span {
             column: 2,
-            text: "Up/Down: Select   Left/Right: Adjust   Enter/A: Confirm   F10/Esc/B: Close".to_owned(),
+            text: tab_bar.to_owned(),
+            tone: Tone::Heading,
+        }],
+    });
+    rows.push(Row {
+        band: Band::Plain,
+        spans: vec![Span {
+            column: 2,
+            text: "Up/Down: Select   Left/Right: Adjust   Tab/LB/RB: Page   F10/Esc/B: Close".to_owned(),
             tone: Tone::Dim,
         }],
     });
     rows.push(Row { band: Band::Rule, spans: Vec::new() });
 
     const VISIBLE: usize = 13;
-    let end = (st.scroll + VISIBLE).min(ITEMS.len());
+    let items = st.active_items();
+    let end = (st.scroll + VISIBLE).min(items.len());
     for idx in st.scroll..end {
-        let item = ITEMS[idx];
+        let item = items[idx];
         let (label, val, tag, tag_tone) = item_display(st, item);
         let selected = idx == st.cursor;
         let is_restart_btn = item == Item::SaveAndRestart && st.needs_restart;
@@ -798,7 +967,7 @@ fn render_panel(st: &MenuState) {
                 },
                 Span {
                     column: 35,
-                    text: if matches!(item, Item::SaveAndRestart | Item::Resume) {
+                    text: if matches!(item, Item::SaveAndRestart | Item::Resume | Item::ResetEngineDefaults) {
                         val
                     } else if selected {
                         format!("< {val} >")
@@ -923,12 +1092,19 @@ pub fn poll(actions: u32) -> u32 {
     }
 
     let mut dirty = false;
+    if pressed & (ACT_PREV_PAGE | ACT_NEXT_PAGE) != 0 {
+        st.tab = 1 - st.tab;
+        st.cursor = 0;
+        st.scroll = 0;
+        dirty = true;
+    }
+    let items = st.active_items();
     if step & ACT_UP != 0 {
-        st.cursor = if st.cursor == 0 { ITEMS.len() - 1 } else { st.cursor - 1 };
+        st.cursor = if st.cursor == 0 { items.len() - 1 } else { st.cursor - 1 };
         dirty = true;
     }
     if step & ACT_DOWN != 0 {
-        st.cursor = (st.cursor + 1) % ITEMS.len();
+        st.cursor = (st.cursor + 1) % items.len();
         dirty = true;
     }
     const VISIBLE: usize = 13;
@@ -938,7 +1114,7 @@ pub fn poll(actions: u32) -> u32 {
         st.scroll = st.cursor + 1 - VISIBLE;
     }
 
-    let cur_item = ITEMS[st.cursor];
+    let cur_item = items[st.cursor];
     if step & ACT_LEFT != 0 {
         step_item(st, cur_item, -1);
         dirty = true;

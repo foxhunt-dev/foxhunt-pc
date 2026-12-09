@@ -1935,6 +1935,8 @@ void gi_poll_if_due_locked() {
         constexpr uint32_t kActBack       = 1u << 5;
         constexpr uint32_t kActToggle     = 1u << 6;
         constexpr uint32_t kActRestartKey = 1u << 7;
+        constexpr uint32_t kActPrevPage   = 1u << 8;
+        constexpr uint32_t kActNextPage   = 1u << 9;
 
         uint32_t actions = 0u;
         const bool pad_combo = (pad.buttons & (kGiBtnLB | kGiBtnRB | kGiBtnMenu)) == (kGiBtnLB | kGiBtnRB | kGiBtnMenu);
@@ -1946,6 +1948,8 @@ void gi_poll_if_due_locked() {
         if (has_key(VK_RETURN) || has_key(VK_SPACE) || (pad.buttons & kGiBtnA))   actions |= kActConfirm;
         if (has_key(VK_ESCAPE) || has_key(VK_BACK)  || (pad.buttons & kGiBtnB))   actions |= kActBack;
         if (has_key('R') || (pad.buttons & kGiBtnY))                              actions |= kActRestartKey;
+        if (!pad_combo && ((pad.buttons & kGiBtnLB) != 0u))                       actions |= kActPrevPage;
+        if (!pad_combo && (has_key(VK_TAB) || (pad.buttons & kGiBtnRB) != 0u))    actions |= kActNextPage;
 
         if (poll_fn(actions) != 0u) {
             g_pause_menu_release_mouse.store(true, std::memory_order_release);

@@ -273,6 +273,11 @@ void RagePcHooks::set_logger(void (*log_fn)(const char*)) {
     log_fn_.store(log_fn, std::memory_order_release);
 }
 
+void RagePcHooks::set_settings_callbacks(void (*on_apply)(void*), void (*on_needs_update)(uintptr_t)) {
+    settings_apply_cb_.store(on_apply, std::memory_order_release);
+    settings_needs_update_cb_.store(on_needs_update, std::memory_order_release);
+}
+
 void RagePcHooks::reset_stats() {
     frame_flips_.store(0, std::memory_order_relaxed);
     ingame_ticks_.store(0, std::memory_order_relaxed);
@@ -523,6 +528,9 @@ uint64_t __stdcall RagePcHooks::hook_settings_apply(uintptr_t mgr, uintptr_t set
                 log_fn(msg);
             }
         }
+        if (auto cb = self.settings_apply_cb_.load(std::memory_order_acquire)) {
+            cb(reinterpret_cast<void*>(settings));
+        }
     }
     using Fn = uint64_t(__stdcall*)(uintptr_t, uintptr_t, uint32_t);
     if (auto fn = reinterpret_cast<Fn>(self.orig_settings_apply_.load(std::memory_order_acquire))) {
@@ -533,6 +541,9 @@ uint64_t __stdcall RagePcHooks::hook_settings_apply(uintptr_t mgr, uintptr_t set
 
 uint64_t __stdcall RagePcHooks::hook_settings_needs_update(uintptr_t mgr) {
     auto& self = instance();
+    if (auto cb = self.settings_needs_update_cb_.load(std::memory_order_acquire)) {
+        cb(mgr);
+    }
     using Fn = uint64_t(__stdcall*)(uintptr_t);
     if (auto fn = reinterpret_cast<Fn>(self.orig_settings_needs_update_.load(std::memory_order_acquire))) {
         return fn(mgr);

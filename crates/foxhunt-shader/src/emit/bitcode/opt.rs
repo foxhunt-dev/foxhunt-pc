@@ -309,6 +309,7 @@ impl InstSet {
 /// instruction loops compare integer IDs instead of matching `dx.op.` strings.
 struct FixedFuncs {
     buf_load: Vec<bool>,
+    tex_read: Vec<bool>,
     annotate: Option<u32>,
     binding: Option<u32>,
 }
@@ -775,6 +776,141 @@ impl Module {
         matches!(self.consts[c as usize].1, Const::Float(0))
     }
 
+    /// True if `v` (f32) is provably strictly `> +0.0` (never `±0.0`, never `NaN`, never negative).
+    fn is_pos_f32(&self, sf: &SimpFuncs, v: V, depth: u32) -> bool {
+        if let Some(x) = self.f32_k(v) {
+            return x > 0.0;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else { return false };
+        match &self.insts[idx as usize].op {
+            Op::Call(f, args)
+                if Some(*f) == sf.binary_f32
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 35)) =>
+            {
+                // DXIL FMax(a, b): if either operand is provably > +0.0 (even if the other is NaN/neg/zero),
+                // D3D12 FMax returns the non-NaN greater value -> always > +0.0.
+                self.is_pos_f32(sf, args[1], depth - 1) || self.is_pos_f32(sf, args[2], depth - 1)
+            }
+            Op::Call(f, args)
+                if Some(*f) == sf.binary_f32
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 36)) =>
+            {
+                self.is_pos_f32(sf, args[1], depth - 1) && self.is_pos_f32(sf, args[2], depth - 1)
+            }
+            Op::Select(_, a, b) => {
+                self.is_pos_f32(sf, *a, depth - 1) && self.is_pos_f32(sf, *b, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `v` (f32) is provably strictly `< -0.0` (never `±0.0`, never `NaN`, never positive).
+    fn is_neg_f32(&self, sf: &SimpFuncs, v: V, depth: u32) -> bool {
+        if let Some(x) = self.f32_k(v) {
+            return x < 0.0;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else { return false };
+        match &self.insts[idx as usize].op {
+            Op::Call(f, args)
+                if Some(*f) == sf.binary_f32
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 36)) =>
+            {
+                self.is_neg_f32(sf, args[1], depth - 1) || self.is_neg_f32(sf, args[2], depth - 1)
+            }
+            Op::Call(f, args)
+                if Some(*f) == sf.binary_f32
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 35)) =>
+            {
+                self.is_neg_f32(sf, args[1], depth - 1) && self.is_neg_f32(sf, args[2], depth - 1)
+            }
+            Op::Select(_, a, b) => {
+                self.is_neg_f32(sf, *a, depth - 1) && self.is_neg_f32(sf, *b, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `v` (i32) provably has `(v & 0x7FFF_FFFF) != 0` (at least one non-sign bit is 1).
+    fn known_nonzero_mag_u32(&self, sf: &SimpFuncs, v: V, depth: u32) -> bool {
+        if let Some((_, k)) = self.int_k(v) {
+            return (k & 0x7FFF_FFFF) != 0;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else { return false };
+        match &self.insts[idx as usize].op {
+            Op::Bin(Bin::Or, a, b) => {
+                self.known_nonzero_mag_u32(sf, *a, depth - 1)
+                    || self.known_nonzero_mag_u32(sf, *b, depth - 1)
+            }
+            Op::Cast(Cast::Bitcast, x)
+                if matches!(self.types[self.type_of(*x).0 as usize], TypeDef::Float) =>
+            {
+                self.is_pos_f32(sf, *x, depth - 1) || self.is_neg_f32(sf, *x, depth - 1)
+            }
+            Op::Select(_, a, b) => {
+                self.known_nonzero_mag_u32(sf, *a, depth - 1)
+                    && self.known_nonzero_mag_u32(sf, *b, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `v` (i32) is provably `!= 0` for every input bit pattern.
+    /// Eliminates redundant `((a | b) & 0x7FFFFFFF) == 0` signed-zero checks emitted around
+    /// GFX10 `v_max_f32`/`v_min_f32` whenever either operand is provably non-zero.
+    fn known_nonzero_u32(&self, sf: &SimpFuncs, v: V, depth: u32) -> bool {
+        if let Some((_, k)) = self.int_k(v) {
+            return (k & 0xFFFF_FFFF) != 0;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else { return false };
+        match &self.insts[idx as usize].op {
+            Op::Bin(Bin::Or, a, b) => {
+                self.known_nonzero_u32(sf, *a, depth - 1)
+                    || self.known_nonzero_u32(sf, *b, depth - 1)
+            }
+            Op::Bin(Bin::And, a, b) => {
+                if self
+                    .int_k(*b)
+                    .is_some_and(|(_, m)| (m & 0x7FFF_FFFF) == 0x7FFF_FFFF)
+                {
+                    return self.known_nonzero_mag_u32(sf, *a, depth - 1);
+                }
+                if self
+                    .int_k(*a)
+                    .is_some_and(|(_, m)| (m & 0x7FFF_FFFF) == 0x7FFF_FFFF)
+                {
+                    return self.known_nonzero_mag_u32(sf, *b, depth - 1);
+                }
+                false
+            }
+            Op::Cast(Cast::Bitcast, x)
+                if matches!(self.types[self.type_of(*x).0 as usize], TypeDef::Float) =>
+            {
+                self.is_pos_f32(sf, *x, depth - 1) || self.is_neg_f32(sf, *x, depth - 1)
+            }
+            Op::Select(_, a, b) => {
+                self.known_nonzero_u32(sf, *a, depth - 1)
+                    && self.known_nonzero_u32(sf, *b, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
     fn is_finite_f32(&self, sf: &SimpFuncs, v: V, depth: u32) -> bool {
         if let Some(x) = self.f32_k(v) {
             return x.is_finite();
@@ -958,6 +1094,15 @@ impl Module {
                     && self.type_of(x) == ty
                 {
                     return Some(x);
+                }
+                // Provably non-zero i32 compared against 0 (kills dead signed-zero FMax/FMin guards).
+                if p == pred::EQ || p == pred::NE {
+                    if self.int_k(b) == Some((32, 0)) && self.known_nonzero_u32(sf, a, 6) {
+                        return Some(self.bool(p == pred::NE));
+                    }
+                    if self.int_k(a) == Some((32, 0)) && self.known_nonzero_u32(sf, b, 6) {
+                        return Some(self.bool(p == pred::NE));
+                    }
                 }
                 None
             }
@@ -1230,28 +1375,55 @@ impl Module {
         })
     }
 
+    /// Whether the program holds a store to a texture or an atomic (buffer
+    /// stores change no texture).
+    fn stores_to_textures(&self) -> bool {
+        let is_store: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                name.starts_with("textureStore") || name.starts_with("atomic")
+            })
+            .collect();
+        if !is_store.iter().any(|&s| s) {
+            return false;
+        }
+        self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+            matches!(self.insts[i as usize].op, Op::Call(f, _) if is_store[f as usize])
+        })
+    }
+
     fn fixed_funcs(&self) -> FixedFuncs {
         let mut buf_load = Vec::with_capacity(self.funcs.len());
+        let mut tex_read = Vec::with_capacity(self.funcs.len());
         let mut annotate = None;
         let mut binding = None;
         for (idx, f) in self.funcs.iter().enumerate() {
             let name = f.name.as_str();
             let short = name.strip_prefix("dx.op.").unwrap_or(name);
             buf_load.push(short.starts_with("rawBufferLoad") || short.starts_with("bufferLoad"));
+            // Explicit-LOD / derivative-free texture reads only (never implicit-derivative `sample`/`sampleBias`/`sampleCmp`).
+            tex_read.push(
+                short.starts_with("textureLoad")
+                    || short.starts_with("sampleLevel")
+                    || short.starts_with("sampleGrad")
+                    || short.starts_with("sampleCmpLevelZero")
+                    || short.starts_with("textureGather"),
+            );
             if name == "dx.op.annotateHandle" {
                 annotate = Some(idx as u32);
             } else if name == "dx.op.createHandleFromBinding" {
                 binding = Some(idx as u32);
             }
         }
-        FixedFuncs { buf_load, annotate, binding }
+        FixedFuncs { buf_load, tex_read, annotate, binding }
     }
 
-    /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
-    /// any buffer read where the program stores to none (`every`), else a
-    /// read of one of the host's own tables, which no view of the title's
-    /// lies in.
-    fn fixed_read(&self, i: u32, every: bool, ff: &FixedFuncs) -> bool {
+    /// [`FIXED`]: whether `i` reads a buffer or explicit-LOD texture the program
+    /// cannot change: any buffer read when `every_buf`, any derivative-free
+    /// texture read when `every_tex`, else a read of one of the host's own tables.
+    fn fixed_read(&self, i: u32, every_buf: bool, every_tex: bool, ff: &FixedFuncs) -> bool {
         let call = |v: V, expected_fn: Option<u32>| -> Option<&[V]> {
             let target = expected_fn?;
             let V::Inst(a) = v else { return None };
@@ -1263,10 +1435,13 @@ impl Module {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return false;
         };
+        if every_tex && ff.tex_read[*f as usize] {
+            return true;
+        }
         if !ff.buf_load[*f as usize] {
             return false;
         }
-        if every {
+        if every_buf {
             return true;
         }
         // The handle's binding: (first, last, space, class), class 0 an SRV.
@@ -1298,7 +1473,9 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let sf = self.simp_funcs();
-        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let fixed = (passes & FIXED != 0).then(|| {
+            (!self.stores_to_buffers(), !self.stores_to_textures(), self.fixed_funcs())
+        });
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1451,7 +1628,7 @@ impl Module {
                     Effect::Pure => passes & REUSE != 0,
                     Effect::Reads => fixed
                         .as_ref()
-                        .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
+                        .is_some_and(|(every_buf, every_tex, ff)| self.fixed_read(i, *every_buf, *every_tex, ff)),
                     _ => false,
                 };
                 if unchanging {
@@ -1750,6 +1927,7 @@ impl Module {
         let effects = self.effects();
         let allow_fixed = passes & FIXED != 0;
         let every_buf_fixed = allow_fixed && !self.stores_to_buffers();
+        let every_tex_fixed = allow_fixed && !self.stores_to_textures();
         let ff = self.fixed_funcs();
 
         // Precompute function categories for wave-uniformity & Tier-1 metadata.
@@ -1816,7 +1994,7 @@ impl Module {
                             args.iter().all(|&x| op_uniform(&uniform, x))
                         } else if is_meta_fn[fi] || is_heap_fn[fi] || is_pure_alu_fn[fi] {
                             args.iter().all(|&x| op_uniform(&uniform, x))
-                        } else if allow_fixed && self.fixed_read(i, every_buf_fixed, &ff) {
+                        } else if allow_fixed && self.fixed_read(i, every_buf_fixed, every_tex_fixed, &ff) {
                             args.iter().all(|&x| op_uniform(&uniform, x))
                         } else {
                             false
@@ -1910,13 +2088,13 @@ impl Module {
                                 // blocks only when wave-uniform (no divergence).
                                 (me || u, true)
                             }
-                            Op::Call(_, _) if allow_fixed && self.fixed_read(i, false, &ff) => {
+                            Op::Call(_, _) if allow_fixed && self.fixed_read(i, false, false, &ff) => {
                                 // Host table read (`SLOT_TABLES`/`SLOT_SHIFTS`/`SLOT_STRIDES`):
                                 // immutable, fault-free, 1 dword -> always hoist when invariant.
                                 (me || u, true)
                             }
-                            Op::Call(_, _) if every_buf_fixed && self.fixed_read(i, true, &ff) => {
-                                // General immutable SRV read (no buffer stores in shader):
+                            Op::Call(_, _) if (every_buf_fixed || every_tex_fixed) && self.fixed_read(i, every_buf_fixed, every_tex_fixed, &ff) => {
+                                // General immutable SRV/explicit-LOD texture read:
                                 // hoist unconditionally if `must_exec`, or if wave-uniform
                                 // inside a compact inner loop (keeps outer-loop UR pressure low).
                                 let ok = me || (compact_loop && u);
@@ -2145,8 +2323,8 @@ impl Module {
         let reached = self.reached();
         let effects = self.effects();
 
-        // Find loads whose ONLY uses are `Op::Extract(_, 0)`.
-        let mut has_lane0 = vec![false; self.insts.len()];
+        // Find loads whose ONLY uses are `Op::Extract(_, lane)` with `lane < 4`.
+        let mut used_lanes = vec![0u8; self.insts.len()];
         let mut bad_use = vec![false; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
@@ -2154,8 +2332,9 @@ impl Module {
             }
             for &i in blk.phis.iter().chain(&blk.body) {
                 match &self.insts[i as usize].op {
-                    Op::Extract(V::Inst(src), 0) => has_lane0[*src as usize] = true,
-                    Op::Extract(V::Inst(src), _) => bad_use[*src as usize] = true,
+                    Op::Extract(V::Inst(src), lane) if *lane < 4 => {
+                        used_lanes[*src as usize] |= 1u8 << *lane;
+                    }
                     op => {
                         for_each_operand(op, |v| {
                             if let V::Inst(src) = v {
@@ -2231,10 +2410,11 @@ impl Module {
 
         type GroupKey = (u32, V, bool, Option<V>, Option<V>);
         let mut widen: Vec<(u32, u8)> = Vec::new();
+        // `merge_map[src] = Some((target_id, lane_bias))` remaps `Extract(src, lane)` -> `Extract(target_id, lane + lane_bias)`.
         let mut merge_map: Vec<Option<(u32, u32)>> = vec![None; self.insts.len()];
 
         let flush_segment = |keys: &mut Vec<GroupKey>,
-                             groups: &mut FxHashMap<GroupKey, Vec<(u32, usize, u32)>>,
+                             groups: &mut FxHashMap<GroupKey, Vec<(u32, u32, usize, u32)>>,
                              widen: &mut Vec<(u32, u8)>,
                              merge_map: &mut [Option<(u32, u32)>]| {
             for key in keys.drain(..) {
@@ -2244,41 +2424,51 @@ impl Module {
                 if entries.len() < 2 {
                     continue;
                 }
-                entries.sort_unstable_by_key(|&(off, pos, _)| (off, pos));
+                entries.sort_unstable_by_key(|&(off, _, pos, _)| (off, pos));
                 entries.dedup_by_key(|e| e.0);
                 let is_const_base = key.4.is_none();
                 let mut i = 0;
                 while i < entries.len() {
-                    let (k0, pos0, id0) = entries[i];
-                    let mut run = 1usize;
-                    while run < 4 && i + run < entries.len() {
-                        let Some(want_k) = k0.checked_add(4 * (run as u32)) else {
+                    let (k0, lanes0, pos0, id0) = entries[i];
+                    let mut total_lanes = lanes0;
+                    let mut merged_count = 1usize;
+                    let mut offsets: [(u32, u32); 4] = [(0, 0); 4];
+                    let mut n_merged = 0usize;
+                    while i + merged_count < entries.len() && total_lanes < 4 {
+                        let Some(want_k) = k0.checked_add(4 * total_lanes) else {
                             break;
                         };
-                        if is_const_base && want_k > MAX_RAW_OFF {
+                        let (kj, lanesj, posj, idj) = entries[i + merged_count];
+                        if kj != want_k || posj <= pos0 || total_lanes + lanesj > 4 {
                             break;
                         }
-                        let (kj, posj, _) = entries[i + run];
-                        if kj != want_k || posj <= pos0 {
+                        if is_const_base
+                            && kj
+                                .checked_add(4 * (lanesj - 1))
+                                .is_none_or(|end| end > MAX_RAW_OFF)
+                        {
                             break;
                         }
-                        run += 1;
+                        offsets[n_merged] = (idj, total_lanes);
+                        n_merged += 1;
+                        total_lanes += lanesj;
+                        merged_count += 1;
                     }
-                    if run >= 2 {
-                        let new_mask = (1u8 << run) - 1;
+                    if n_merged > 0 {
+                        let new_mask = (1u8 << total_lanes) - 1;
                         widen.push((id0, new_mask));
-                        for j in 1..run {
-                            merge_map[entries[i + j].2 as usize] = Some((id0, j as u32));
+                        for &(idj, lane_bias) in &offsets[..n_merged] {
+                            merge_map[idj as usize] = Some((id0, lane_bias));
                         }
                     }
-                    i += run;
+                    i += merged_count;
                 }
             }
             groups.clear();
         };
 
         let mut keys: Vec<GroupKey> = Vec::new();
-        let mut groups: FxHashMap<GroupKey, Vec<(u32, usize, u32)>> = FxHashMap::default();
+        let mut groups: FxHashMap<GroupKey, Vec<(u32, u32, usize, u32)>> = FxHashMap::default();
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
@@ -2288,7 +2478,7 @@ impl Module {
                     flush_segment(&mut keys, &mut groups, &mut widen, &mut merge_map);
                     continue;
                 }
-                if !has_lane0[i as usize] || bad_use[i as usize] {
+                if used_lanes[i as usize] == 0 || bad_use[i as usize] {
                     continue;
                 }
                 let Op::Call(f, args) = &self.insts[i as usize].op else {
@@ -2297,10 +2487,16 @@ impl Module {
                 if !is_raw32[*f as usize] || args.len() != 6 {
                     continue;
                 }
-                if self.int_k(args[0]) != Some((32, 139))
-                    || self.int_k(args[4]) != Some((8, 1))
-                    || self.int_k(args[5]) != Some((32, 4))
-                {
+                if self.int_k(args[0]) != Some((32, 139)) || self.int_k(args[5]) != Some((32, 4)) {
+                    continue;
+                }
+                let lanes = match self.int_k(args[4]) {
+                    Some((8, 1)) => 1u32,
+                    Some((8, 3)) => 2u32,
+                    Some((8, 7)) => 3u32,
+                    _ => continue,
+                };
+                if (used_lanes[i as usize] & !((1u8 << lanes) - 1)) != 0 {
                     continue;
                 }
                 if !matches!(args[3], V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
@@ -2311,11 +2507,11 @@ impl Module {
                 let key: GroupKey = (*f, args[1], clamped, shift, base);
                 match groups.entry(key) {
                     std::collections::hash_map::Entry::Occupied(mut e) => {
-                        e.get_mut().push((off, pos, i));
+                        e.get_mut().push((off, lanes, pos, i));
                     }
                     std::collections::hash_map::Entry::Vacant(e) => {
                         keys.push(key);
-                        e.insert(vec![(off, pos, i)]);
+                        e.insert(vec![(off, lanes, pos, i)]);
                     }
                 }
             }
@@ -2336,10 +2532,10 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if let Op::Extract(V::Inst(src), 0) = self.insts[i as usize].op
-                    && let Some((id0, lane)) = merge_map[src as usize]
+                if let Op::Extract(V::Inst(src), lane) = self.insts[i as usize].op
+                    && let Some((id0, lane_bias)) = merge_map[src as usize]
                 {
-                    self.insts[i as usize].op = Op::Extract(V::Inst(id0), lane);
+                    self.insts[i as usize].op = Op::Extract(V::Inst(id0), lane + lane_bias);
                 }
             }
         }

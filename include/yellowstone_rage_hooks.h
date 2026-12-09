@@ -54,6 +54,7 @@ public:
     void bind_engine(PcRenderer* renderer, PcVramManager* vram);
     void set_subrender_expanded(bool expanded);
     void set_logger(void (*log_fn)(const char*));
+    void set_settings_callbacks(void (*on_apply)(void*), void (*on_needs_update)(uintptr_t));
 
     /// Installs all verified native PC RAGE hooks using `dispatcher` (which must already have
     /// discovered `.recomp` slots from `image_base` or registered slots for testing).
@@ -118,6 +119,8 @@ private:
     std::atomic<uint64_t> wc_alloc_calls_{0};
     std::atomic<uint64_t> wc_free_calls_{0};
     std::atomic<bool>     audio_no_output_{false};
+    std::atomic<void (*)(void*)>    settings_apply_cb_{nullptr};
+    std::atomic<void (*)(uintptr_t)> settings_needs_update_cb_{nullptr};
     std::atomic<bool>     subrender_expanded_{false};
     std::atomic<void (*)(const char*)> log_fn_{nullptr};
 };

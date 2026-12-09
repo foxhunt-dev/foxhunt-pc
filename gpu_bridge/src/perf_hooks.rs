@@ -1400,5 +1400,12 @@ pub fn install_all(
         count += install_dlss_hooks(image_base, install_fn, hook_imp);
     }
 
+    // 12. Native RAGE SettingsManager metadata (chained cleanly through RagePcHooks's existing apply/needs_update detours)
+    if !skip("settings")
+        && let Some(mgr) = foxhunt_game::hooks::hooks(RETAIL_BLAKE3).and_then(|h| h.settings)
+    {
+        crate::rage_settings::init_metadata(mgr);
+    }
+
     count
 }

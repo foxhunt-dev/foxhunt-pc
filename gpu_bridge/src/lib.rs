@@ -18,6 +18,7 @@ mod mips;
 mod pause_menu;
 mod perf_hooks;
 mod pieces;
+mod rage_settings;
 mod subrender;
 
 use foxhunt_formats::bcpack::{self, Tables};
@@ -1259,4 +1260,14 @@ pub extern "C" fn ys_gpu_pause_menu_register(
 #[unsafe(no_mangle)]
 pub extern "C" fn ys_gpu_pause_menu_poll(actions: u32) -> u32 {
     pause_menu::poll(actions)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ys_gpu_rage_settings_on_apply(block: *mut c_void) {
+    rage_settings::on_apply(block.cast::<u8>());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ys_gpu_rage_settings_on_needs_update(manager: usize) {
+    rage_settings::on_needs_update(manager);
 }

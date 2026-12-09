@@ -11455,8 +11455,7 @@ impl Host {
                 flush_merged(&mut merged_barriers, &mut lists);
                 lists.push(Some(sync));
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
-                flush_merged(&mut merged_barriers, &mut lists);
+            if let Some(prelude) = list.prelude(&mut noted, &mut merged_barriers) {
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
@@ -12792,7 +12791,11 @@ impl HostList {
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        noted: &mut PreludeNotes,
+        merged_barriers: &mut crate::barriers::MergedBarriers,
+    ) -> Option<ID3D12CommandList> {
         if self.card_flags.load(Ordering::Acquire) & CARD_FLAG_FILLS == 0 {
             return None;
         }
@@ -12812,6 +12815,13 @@ impl HostList {
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
                 crate::cardzones::layer(list, false, "layer: preludes");
+                // Fold any preceding coalesced barrier-only lists straight into the head
+                // of this prelude list instead of submitting a separate barrier command list!
+                if !merged_barriers.is_empty()
+                    && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+                {
+                    merged_barriers.record_and_clear(&list7);
+                }
                 // Behind what the flights' shaders wrote to the copies,
                 // into the scratch (a GPU upload heap's buffer, in the
                 // common state, taken to the copy state by the copy),

@@ -867,11 +867,34 @@ static void gpu_bridge_present_cb(uint64_t frame_index) {
         ys_gpu_save_pipeline_cache();
     }
     if (frame_index <= 3u || (frame_index % 60u) == 0u) {
+        static LARGE_INTEGER s_qpc_freq{};
+        static LARGE_INTEGER s_last_qpc{};
+        static uint64_t s_last_frame = 0;
+        if (s_qpc_freq.QuadPart == 0) {
+            QueryPerformanceFrequency(&s_qpc_freq);
+        }
+        LARGE_INTEGER now_qpc{};
+        QueryPerformanceCounter(&now_qpc);
+        double fps = 0.0;
+        double dt_ms = 0.0;
+        if (s_last_qpc.QuadPart != 0 && frame_index > s_last_frame && s_qpc_freq.QuadPart > 0) {
+            const double sec = static_cast<double>(now_qpc.QuadPart - s_last_qpc.QuadPart)
+                             / static_cast<double>(s_qpc_freq.QuadPart);
+            if (sec > 1e-6) {
+                const double frames = static_cast<double>(frame_index - s_last_frame);
+                fps = frames / sec;
+                dt_ms = (sec * 1000.0) / frames;
+            }
+        }
+        s_last_qpc = now_qpc;
+        s_last_frame = frame_index;
         const RageHookStats st = RagePcHooks::instance().stats();
         YsGpuPerfStats gp{};
         ys_gpu_perf_stats(&gp);
-        boot_logf("[LIVE-3D] PresentX frame=%llu | flips=%llu ticks=%llu phases=%llu wb=%llu wc=%llu/%llu pager=%llu pieces=%llu slots=%llu warps=%llu",
+        boot_logf("[LIVE-3D] PresentX frame=%llu | fps=%.1f dt=%.2fms | flips=%llu ticks=%llu phases=%llu wb=%llu wc=%llu/%llu pager=%llu pieces=%llu slots=%llu warps=%llu",
                   static_cast<unsigned long long>(frame_index),
+                  fps,
+                  dt_ms,
                   static_cast<unsigned long long>(gp.frame_flips),
                   static_cast<unsigned long long>(gp.ingame_ticks),
                   static_cast<unsigned long long>(st.render_phase_calls),
@@ -940,6 +963,9 @@ static void ensure_gpu_bridge_initialized() {
             ucfg.vsync ? 0u : ucfg.fps_cap);
         ys_gpu_pause_menu_register(&pc_platform_set_mouse_sens, &pc_platform_flush_saves);
         pc_platform_set_pause_menu_poller(&ys_gpu_pause_menu_poll);
+        RagePcHooks::instance().set_settings_callbacks(
+            &ys_gpu_rage_settings_on_apply,
+            &ys_gpu_rage_settings_on_needs_update);
         if (g_host_base != 0) {
             // Feed RAGE 1.0.2.1's 30s watchdog heartbeat (host+0x71B6338) during cold shader compilation.
             ys_gpu_feed_watchdog_at(g_host_base + 0x71B6338ULL);

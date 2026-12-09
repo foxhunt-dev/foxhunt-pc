@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -330,6 +331,9 @@ pub struct LauncherConfig {
     pub fg_multiplier: u32,
     pub fg_backend: FgBackend,
     pub reflex: ReflexMode,
+    /// Native RAGE 0x6F8 settings block overrides (applied directly by SettingsManager hook).
+    #[serde(default)]
+    pub engine: BTreeMap<String, f64>,
 }
 
 impl Default for LauncherConfig {
@@ -356,6 +360,7 @@ impl Default for LauncherConfig {
             fg_multiplier: 2,
             fg_backend: FgBackend::Auto,
             reflex: ReflexMode::Off,
+            engine: BTreeMap::new(),
         };
         cfg.apply_preset(GpuPreset::Rtx5090);
         cfg
@@ -456,7 +461,7 @@ impl LauncherConfig {
     pub fn load(runtime_dir: &Path) -> (Self, bool) {
         let path = runtime_dir.join("yellowstone_launcher.json");
         if let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(cfg) = serde_json::from_str::<Self>(&text)
+            && let Ok(cfg) = serde_json::from_str::<Self>(text.trim_start_matches('\u{feff}'))
         {
             return (cfg, true);
         }
