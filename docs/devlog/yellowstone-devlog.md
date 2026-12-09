@@ -66,6 +66,23 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 18 — `2026-12-09` · DXIL Wave 10 (`Saturate(v_mul_legacy_f32)` + Sign-of-Zero-Blind 10-Inst `FMax`/`FMin` Guard Elision + `select i1`/`FACTS` + `lshr(shl)` Folding: `68.6–70.0 FPS` `1080p` / `67.0–69.5 FPS` `1440p` Full Series X Ultra)
+- **DXIL Wave 10 (`crates/foxhunt-shader/src/emit/bitcode/opt.rs`):**
+  - **Exact `Saturate(v_mul_legacy_f32(a, b))` Guard Elision:** per D3D12 spec, `Saturate` maps both `NaN` and `-0.0` to `+0.0`, so `Saturate(v_mul_legacy_f32(a, b)) === Saturate(fmul(a, b))` for **all** float pairs (including `0 * Inf` and `0 * NaN`) with zero finiteness precondition.
+  - **Sign-of-Zero-Blind `v_max_f32`/`v_min_f32` 10-Instruction Guard Elision (`elide_legacy_muls()`):** elides the 10-instruction `((bitcast(a) | bitcast(b)) & 0x7FFF_FFFF) == 0` signed-zero guard around `FMax`/`FMin` whenever all transitive consumers are sign-of-zero-blind (both 2-operand and constant-`0.0` folded forms), also unlocking downstream `FMin(FMax(x, 0.0), 1.0) -> Saturate(x)` fusion.
+  - **Boolean `select i1` Canonicalization, `FACTS` Propagation & Branch Flip:** teaches `learn()` to extract both operands from constant-branch `select i1`, canonicalizes `select(c, false, true)` → `xor(c, true)`, `select(c, true, y)` → `or(c, y)`, `select(c, x, false)` → `and(c, x)`, simplifies nested implied-condition `select` chains, and flips `CondBr(xor(c, true), t, f)` → `CondBr(c, f, t)`.
+  - **Byte/Short Zero-Extract Folding:** collapses `lshr(shl(x, k), k)` → `and(x, all >> k)` in-place across packed attribute/mask unpacks.
+  - **Verified DXIL Reductions (`dxc -dumpbin rc=0` on BOTH NVIDIA `wave32` AND AMD `wave64`):**
+    - `2af15279e972b948` (`#1` pixel): **`16,273 -> 15,675` IR lines (`-598` lines, `-3,388 B`, `-130` selects, `-104` `oeq0` guards)** — cumulative **`-1,680` lines (`-9.7%`)** since Wave 7!
+    - `9b330a4c15bc3e97` (`#5` mesh): **`7,960 -> 7,677` IR lines (`-283` lines, `-1,540 B`, `-52` selects, `-44` `oeq0`)**
+    - `b0e293b1b8fa5a77` (`#6` pixel): **`2,765 -> 2,688` IR lines (`-77` lines, `-412 B`, `-12` selects, `-10` `oeq0`)**
+    - `456f02b52910aabc` (`#2` pixel): **`980 -> 957` IR lines (`-23` lines, `-8` `oeq0`)**
+  - Passed **`58/58`** `foxhunt-shader` unit & live D3D12 GPU tests (including new `wave10_saturate_legacy_mul_fmax_soz_select_i1_and_zext_shift`), **`1/1`** CTest, and precompiled all **`25,753 / 25,753`** retail shaders (`36/36` archives, `0` panics, `144.0s`).
+- **Live Vice City 3D Verification (Full Unmodified Series X Ultra, Frame Gen OFF, `0` errors, `0` dropped draws, `0 being made`):**
+  - **`1920x1080` (DLSS 4 Quality `0.67` + 20% NIS, `5,728–5,898` draws/frame):** **`68.6 FPS` average (`70.0 FPS` peak, `14.3–14.9 ms/frame`)**, **99th `17.1–17.7 ms` (`56.5–58.5 FPS` 1% low)**, worst single frame **`17.5–18.0 ms`**, **`1.9–2.0 ms` CPU prep**.
+  - **`2560x1440` (DLSS 4 Balanced `0.58` + 20% NIS, `5,526–5,578` draws/frame):** **`67.0–69.5 FPS` (`14.4–15.0 ms/frame`)**, **99th `17.9–18.8 ms`**, shortest **`7.4–9.9 ms` (`101–135 FPS`)**, **`2.0–2.1 ms` CPU prep**.
+  - Refreshed portable AVX2 `Yellowstone-PC-Portable.zip` & `Yellowstone-PC-RTX3090.zip` (`ZERO_GAME_FILES_AUDIT=PASS`).
+
 ### Entry 17 — `2026-12-09` · DXIL Wave 9A/9B (Direct `FMad` Lowering + Sign-of-Zero-Blind `v_mul_legacy_f32` Guard Elision) & Wave 9C Inter-List Barrier Folding (`-33%` Inter-List Submission Gaps)
 - **DXIL Wave 9A/9B (`crates/foxhunt-shader/src/emit/lower.rs`, `opt.rs`):**
   - **Wave 9A (Direct `FMad` Lowering for Non-Legacy `v_mad_f32` / `v_madak_f32` / `v_madmk_f32` / `v_mac_f32`):** lowered non-legacy GFX10 MAD/MAC instructions straight to `dx.op.tertiary.f32(FMad)` (opcode 46) instead of separate `Bin::Mul` + `Bin::Add`, cutting intermediate IR and letting downstream `FMad` folding fire immediately.

@@ -652,6 +652,23 @@ impl Module {
                 };
                 self.learn(x, holds != (k != 0), facts, depth - 1);
             }
+            // Wave 10A: boolean `select(c, t, f)` with a constant branch implies both
+            // the condition and the non-constant branch when the constant branch is ruled out.
+            Op::Select(c, t, f) => {
+                if !holds && self.int_k(f) == Some((1, 1)) {
+                    self.learn(c, true, facts, depth - 1);
+                    self.learn(t, false, facts, depth - 1);
+                } else if holds && self.int_k(f) == Some((1, 0)) {
+                    self.learn(c, true, facts, depth - 1);
+                    self.learn(t, true, facts, depth - 1);
+                } else if !holds && self.int_k(t) == Some((1, 1)) {
+                    self.learn(c, false, facts, depth - 1);
+                    self.learn(f, false, facts, depth - 1);
+                } else if holds && self.int_k(t) == Some((1, 0)) {
+                    self.learn(c, false, facts, depth - 1);
+                    self.learn(f, true, facts, depth - 1);
+                }
+            }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
@@ -1379,6 +1396,21 @@ impl Module {
                     *changed = true;
                     return None;
                 }
+                // Wave 10A: byte/short zero-extract `lshr(shl(x, k), k) -> and(x, all >> k)`
+                // (replaces 2 shifts with 1 mask on packed byte/short unpacks).
+                if op == Bin::LShr
+                    && let Some(k) = kb
+                    && k > 0
+                    && k < u64::from(bits)
+                    && let V::Inst(ia) = a
+                    && let Op::Bin(Bin::Shl, x, y) = self.insts[ia as usize].op
+                    && self.int_k(y) == Some((bits, k))
+                {
+                    let ck = self.k(ty, bits, all >> k);
+                    self.insts[i as usize].op = Op::Bin(Bin::And, x, ck);
+                    *changed = true;
+                    return None;
+                }
                 None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
@@ -1536,28 +1568,68 @@ impl Module {
                         _ => {}
                     }
                 }
-                // Under the same condition an inner select is one of its
+                // Under the same (or implied) condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
-                while let V::Inst(x) = t
-                    && let Op::Select(c2, t2, _) = self.insts[x as usize].op
-                    && c2 == c
-                {
-                    (t, inner) = (t2, true);
+                loop {
+                    let V::Inst(x) = t else { break };
+                    let Op::Select(c2, t2, _) = self.insts[x as usize].op else {
+                        break;
+                    };
+                    let implied_true = c2 == c
+                        || matches!(
+                            c2,
+                            V::Inst(oi)
+                                if matches!(self.insts[oi as usize].op, Op::Bin(Bin::Or, p, q) if p == c || q == c)
+                        );
+                    if implied_true {
+                        (t, inner) = (t2, true);
+                    } else {
+                        break;
+                    }
                 }
-                while let V::Inst(x) = f
-                    && let Op::Select(c2, _, f2) = self.insts[x as usize].op
-                    && c2 == c
-                {
-                    (f, inner) = (f2, true);
+                loop {
+                    let V::Inst(x) = f else { break };
+                    let Op::Select(c2, _, f2) = self.insts[x as usize].op else {
+                        break;
+                    };
+                    let implied_false = c2 == c
+                        || matches!(
+                            c2,
+                            V::Inst(ai)
+                                if matches!(self.insts[ai as usize].op, Op::Bin(Bin::And, p, q) if p == c || q == c)
+                        );
+                    if implied_false {
+                        (f, inner) = (f2, true);
+                    } else {
+                        break;
+                    }
                 }
                 if t == f {
                     return Some(t);
                 }
-                if self.int_bits(ty) == Some(1)
-                    && self.int_k(t).is_some_and(|k| k.1 == 1)
-                    && self.int_k(f).is_some_and(|k| k.1 == 0)
-                {
-                    return Some(c);
+                if self.int_bits(ty) == Some(1) {
+                    let kt = self.int_k(t).map(|k| k.1);
+                    let kf = self.int_k(f).map(|k| k.1);
+                    match (kt, kf) {
+                        (Some(1), Some(0)) => return Some(c),
+                        (Some(0), Some(1)) => {
+                            let one = self.bool(true);
+                            self.insts[i as usize].op = Op::Bin(Bin::Xor, c, one);
+                            *changed = true;
+                            return None;
+                        }
+                        (Some(1), None) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
+                            *changed = true;
+                            return None;
+                        }
+                        (None, Some(0)) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
+                            *changed = true;
+                            return None;
+                        }
+                        _ => {}
+                    }
                 }
                 // Bit-exact `v_mul_legacy_f32` select elision: when `select(z, +0.0, fmul(a, b))`
                 // cannot produce NaN or `-0.0` on any zero input, it equals `fmul(a, b)`.
@@ -1892,16 +1964,17 @@ impl Module {
                 if !matches!(self.types[self.insts[mi as usize].ty.0 as usize], TypeDef::Float) {
                     return None;
                 }
+                // Wave 10A: D3D12 `Saturate` maps both `NaN` and `-0.0` to `+0.0`, so
+                // `Saturate(v_mul_legacy_f32(a, b)) === Saturate(fmul(a, b))` for ALL float
+                // pairs including `0 * Inf` and `0 * NaN` with zero finiteness precondition.
                 let safe = if let Some(x) = self.match_oeq_zero(c) {
-                    (x == a && self.is_finite_f32(sf, b, 4))
-                        || (x == b && self.is_finite_f32(sf, a, 4))
+                    x == a || x == b
                 } else if let V::Inst(oi) = c
                     && let Op::Bin(Bin::Or, p, q) = self.insts[oi as usize].op
                     && let (Some(xp), Some(xq)) =
                         (self.match_oeq_zero(p), self.match_oeq_zero(q))
-                    && ((xp == a && xq == b) || (xp == b && xq == a))
                 {
-                    self.is_finite_f32(sf, a, 4) && self.is_finite_f32(sf, b, 4)
+                    (xp == a && xq == b) || (xp == b && xq == a)
                 } else {
                     false
                 };
@@ -2360,6 +2433,19 @@ impl Module {
         let sf = self.simp_funcs();
         let reached = self.reached();
 
+        let matches_f32_bits = |m: &Module, iv: V, fv: V| -> bool {
+            if let V::Inst(bi) = iv
+                && let Op::Cast(Cast::Bitcast, src) = m.insts[bi as usize].op
+                && src == fv
+            {
+                return true;
+            }
+            if let (Some((_, k)), Some(fval)) = (m.int_k(iv), m.f32_k(fv)) {
+                return (k as u32) == fval.to_bits();
+            }
+            false
+        };
+
         let mut candidates: Vec<(u32, V)> = Vec::new();
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
@@ -2369,30 +2455,108 @@ impl Module {
                 let Op::Select(cond, t, f) = self.insts[i as usize].op else {
                     continue;
                 };
-                if !self.is_pos_zero_f32(t) {
+                let V::Inst(fi) = f else { continue };
+                if !matches!(self.types[self.insts[fi as usize].ty.0 as usize], TypeDef::Float) {
                     continue;
                 }
-                let V::Inst(mi) = f else { continue };
-                if !matches!(self.types[self.insts[mi as usize].ty.0 as usize], TypeDef::Float) {
-                    continue;
-                }
-                let Op::Bin(Bin::Mul, a, b_op) = self.insts[mi as usize].op else {
-                    continue;
-                };
-                let ok = if let Some(x) = self.match_oeq_zero(cond) {
-                    (x == a && self.is_finite_f32(&sf, b_op, 6))
-                        || (x == b_op && self.is_finite_f32(&sf, a, 6))
-                } else if let V::Inst(ci) = cond
-                    && let Op::Bin(Bin::Or, c1, c2) = self.insts[ci as usize].op
-                    && let (Some(x1), Some(x2)) = (self.match_oeq_zero(c1), self.match_oeq_zero(c2))
-                    && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
+                // Case 1 (Wave 9B): `v_mul_legacy_f32` guard `select(cond, +0.0, fmul(a, b))`.
+                if self.is_pos_zero_f32(t)
+                    && let Op::Bin(Bin::Mul, a, b_op) = self.insts[fi as usize].op
                 {
-                    self.is_finite_f32(&sf, a, 6) && self.is_finite_f32(&sf, b_op, 6)
-                } else {
-                    false
-                };
-                if ok {
-                    candidates.push((i, f));
+                    let ok = if let Some(x) = self.match_oeq_zero(cond) {
+                        (x == a && self.is_finite_f32(&sf, b_op, 6))
+                            || (x == b_op && self.is_finite_f32(&sf, a, 6))
+                    } else if let V::Inst(ci) = cond
+                        && let Op::Bin(Bin::Or, c1, c2) = self.insts[ci as usize].op
+                        && let (Some(x1), Some(x2)) =
+                            (self.match_oeq_zero(c1), self.match_oeq_zero(c2))
+                        && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
+                    {
+                        self.is_finite_f32(&sf, a, 6) && self.is_finite_f32(&sf, b_op, 6)
+                    } else {
+                        false
+                    };
+                    if ok {
+                        candidates.push((i, f));
+                    }
+                    continue;
+                }
+                // Case 2 (Wave 10A): `v_max_f32` / `v_min_f32` 10-instruction signed-zero guard:
+                // `select(((ia | ib) & 0x7FFF_FFFF) == 0, signed_zero, FMax/FMin(a, b))`
+                // Only differs from `FMax/FMin(a, b)` in the sign of zero when BOTH inputs are ±0.0!
+                if let Op::Call(fn_id, ref args) = self.insts[fi as usize].op
+                    && Some(fn_id) == sf.binary_f32
+                    && args.len() == 3
+                    && matches!(self.int_k(args[0]), Some((32, 35 | 36)))
+                {
+                    let (a, b_op) = (args[1], args[2]);
+                    let V::Inst(ci) = cond else { continue };
+                    let Op::Cmp(pred::EQ, cl, cr) = self.insts[ci as usize].op else {
+                        continue;
+                    };
+                    let mag = if self.int_k(cr) == Some((32, 0)) {
+                        cl
+                    } else if self.int_k(cl) == Some((32, 0)) {
+                        cr
+                    } else {
+                        continue;
+                    };
+                    let V::Inst(mi) = mag else { continue };
+                    let Op::Bin(Bin::And, mp, mq) = self.insts[mi as usize].op else {
+                        continue;
+                    };
+                    let or_v = if self.int_k(mq) == Some((32, 0x7FFF_FFFF)) {
+                        mp
+                    } else if self.int_k(mp) == Some((32, 0x7FFF_FFFF)) {
+                        mq
+                    } else {
+                        continue;
+                    };
+                    let matched_guard = if let V::Inst(oi) = or_v
+                        && let Op::Bin(Bin::Or, ia, ib) = self.insts[oi as usize].op
+                        && ((matches_f32_bits(self, ia, a) && matches_f32_bits(self, ib, b_op))
+                            || (matches_f32_bits(self, ia, b_op) && matches_f32_bits(self, ib, a)))
+                    {
+                        self.f32_k(t) == Some(0.0)
+                            || matches!(
+                                t,
+                                V::Inst(ti)
+                                    if matches!(
+                                        self.insts[ti as usize].op,
+                                        Op::Cast(Cast::Bitcast, V::Inst(si))
+                                            if matches!(
+                                                self.insts[si as usize].op,
+                                                Op::Bin(Bin::And | Bin::Or, x, y)
+                                                    if (x == ia && y == ib) || (x == ib && y == ia)
+                                            )
+                                    )
+                            )
+                    } else if (matches_f32_bits(self, or_v, a) && self.f32_k(b_op) == Some(0.0))
+                        || (matches_f32_bits(self, or_v, b_op) && self.f32_k(a) == Some(0.0))
+                    {
+                        self.f32_k(t) == Some(0.0)
+                            || t == a
+                            || t == b_op
+                            || matches!(
+                                t,
+                                V::Inst(ti)
+                                    if matches!(
+                                        self.insts[ti as usize].op,
+                                        Op::Cast(Cast::Bitcast, V::Inst(si))
+                                            if matches!(
+                                                self.insts[si as usize].op,
+                                                Op::Bin(Bin::And | Bin::Or, x, y)
+                                                    if (x == or_v && matches!(self.int_k(y), Some((32, 0 | 0x8000_0000))))
+                                                        || (y == or_v && matches!(self.int_k(x), Some((32, 0 | 0x8000_0000))))
+                                            )
+                                    )
+                            )
+                    } else {
+                        false
+                    };
+                    if matched_guard {
+                        candidates.push((i, f));
+                    }
                 }
             }
         }
@@ -2570,6 +2734,21 @@ impl Module {
             // Both sides one block: two edges into it, left as they are.
             if t == f {
                 continue;
+            }
+            // Wave 10A: flip `CondBr(xor(c, true), t, f)` -> `CondBr(c, f, t)` so
+            // single-use boolean inversions vanish and `FACTS` learns `c` directly.
+            if let V::Inst(ci) = c
+                && let Op::Bin(Bin::Xor, x, y) = self.insts[ci as usize].op
+            {
+                if self.int_k(y) == Some((1, 1)) {
+                    self.blocks[b].term = Some(Term::CondBr(x, f, t));
+                    changed = true;
+                    continue;
+                } else if self.int_k(x) == Some((1, 1)) {
+                    self.blocks[b].term = Some(Term::CondBr(y, f, t));
+                    changed = true;
+                    continue;
+                }
             }
             let Some((_, k)) = self.int_k(c) else {
                 continue;
@@ -4995,5 +5174,122 @@ mod tests {
             .count();
         assert_eq!(fmad_count, 1, "sign-of-zero-blind legacy_mul + fadd must elide select and auto-declare/fuse FMad");
         assert_eq!(sel_count, 1, "bitcast-consumed legacy_mul select MUST be preserved (bit-exact ±0.0)");
+    }
+
+    #[test]
+    fn wave10_saturate_legacy_mul_fmax_soz_select_i1_and_zext_shift() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_bind = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let cb_ret_f32 = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+
+        let bind_ty = m.func_ty(handle, vec![i32t, res_bind, i32t, i1t]);
+        let ann_ty = m.func_ty(handle, vec![i32t, handle, res_props]);
+        let cb_ty = m.func_ty(cb_ret_f32, vec![i32t, handle, i32t]);
+        let un_f32_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let bin_f32_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let store_out_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+
+        let f_bind = m.function("dx.op.createHandleFromBinding", bind_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let f_cb = m.function("dx.op.cbufferLoadLegacy.f32", cb_ty, Some(Attr::ReadOnly), false);
+        let f_un = m.function("dx.op.unary.f32", un_f32_ty, Some(Attr::ReadNone), false);
+        let f_bin = m.function("dx.op.binary.f32", bin_f32_ty, Some(Attr::ReadNone), false);
+        let f_out = m.function("dx.op.storeOutput.f32", store_out_ty, None, false);
+
+        let b0 = m.new_block();
+        let c0 = m.i32(0);
+        let c13 = m.i32(13);
+        let c16 = m.i32(16);
+        let c24 = m.i32(24);
+        let c_mag = m.i32(0x7FFF_FFFF);
+        let f0 = m.f32(0.0f32.to_bits());
+        let f1 = m.f32(1.0f32.to_bits());
+        let b_false = m.bool(false);
+        let b_true = m.bool(true);
+        let col0 = m.i8(0);
+        let col1 = m.i8(1);
+        let col2 = m.i8(2);
+
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let op_sat = m.i32(7);
+        let op_fmax = m.i32(35);
+        let op_out = m.i32(5);
+        let cls_cbv = m.i8(2);
+
+        let bind_cb = m.aggregate(res_bind, &[c0, c0, c0, cls_cbv]);
+        let props_cb = m.aggregate(res_props, &[c13, c16]);
+        let h_cb_r = m.call(b0, f_bind, vec![op_bind, bind_cb, c0, b_false]);
+        let h_cb = m.call(b0, f_ann, vec![op_ann, h_cb_r, props_cb]);
+        let cb = m.call(b0, f_cb, vec![op_cb, h_cb, c0]);
+        let x = m.extract(b0, cb, 0);
+        let y = m.extract(b0, cb, 1);
+
+        // 1) Saturate(v_mul_legacy_f32(x, 1.0 / y)): even though `1.0 / y` may be ±Inf,
+        //    Saturate(NaN) == +0.0 so the entire legacy_mul guard vanishes!
+        let rcp = m.bin(b0, Bin::SDiv, f1, y);
+        let prod = m.bin(b0, Bin::Mul, x, rcp);
+        let zx = m.cmp(b0, pred::OEQ, x, f0);
+        let zr = m.cmp(b0, pred::OEQ, rcp, f0);
+        let zo = m.bin(b0, Bin::Or, zx, zr);
+        let leg = m.select(b0, zo, f0, prod);
+        let sat = m.call(b0, f_un, vec![op_sat, leg]);
+        m.call(b0, f_out, vec![op_out, c0, c0, col0, sat]);
+
+        // 2) Sign-of-zero-blind `v_max_f32(x, y)` 10-inst signed-zero guard -> elided to raw FMax!
+        let fmx = m.call(b0, f_bin, vec![op_fmax, x, y]);
+        let ix = m.cast(b0, Cast::Bitcast, x, i32t);
+        let iy = m.cast(b0, Cast::Bitcast, y, i32t);
+        let e1 = m.bin(b0, Bin::Or, ix, iy);
+        let e2 = m.bin(b0, Bin::And, e1, c_mag);
+        let zs = m.cmp(b0, pred::EQ, e2, c0);
+        let sg = m.bin(b0, Bin::And, ix, iy);
+        let sf_v = m.cast(b0, Cast::Bitcast, sg, f32t);
+        let fmx_g = m.select(b0, zs, sf_v, fmx);
+        m.call(b0, f_out, vec![op_out, c0, c0, col1, fmx_g]);
+
+        // 3) `lshr(shl(ix, 24), 24)` -> `and(ix, 255)` AND `select(c, false, true)` -> `xor(c, true)`!
+        let shl = m.bin(b0, Bin::Shl, ix, c24);
+        let shr = m.bin(b0, Bin::LShr, shl, c24);
+        let c1 = m.i32(1);
+        let is_one = m.cmp(b0, pred::EQ, shr, c1);
+        let inv = m.select(b0, is_one, b_false, b_true);
+        let pick = m.select(b0, inv, x, y);
+        m.call(b0, f_out, vec![op_out, c0, c0, col2, pick]);
+        m.terminate(b0, Term::Ret);
+
+        m.optimise(ALL);
+
+        let sel_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count();
+        let shl_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Shl, _, _)))
+            .count();
+        let oeq_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(pred::OEQ, _, _)))
+            .count();
+        assert_eq!(oeq_count, 0, "Saturate(v_mul_legacy_f32) must drop fcmp oeq guards even for fdiv/Inf");
+        assert_eq!(shl_count, 0, "lshr(shl(x, 24), 24) must fold to and(x, 255) and drop shl");
+        assert_eq!(sel_count, 1, "only the final `select(is_one, y, x)` should remain (legacy_mul, FMax guard, and i1 not-select all elided)");
     }
 }
