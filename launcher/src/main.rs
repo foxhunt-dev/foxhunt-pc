@@ -1362,6 +1362,64 @@ fn run_cli_if_requested(rt: &Path) -> Option<i32> {
             }
         }
     }
+    if let Some(pos) = args.iter().position(|a| a == "--inspect-shaders") {
+        let game_dir = PathBuf::from(args.get(pos + 1).map(String::as_str).unwrap_or(""));
+        let out_dir = PathBuf::from(args.get(pos + 2).map(String::as_str).unwrap_or("."));
+        let targets: Vec<String> = args[pos + 3..].iter().map(|s| s.to_ascii_lowercase()).collect();
+        let _ = std::fs::create_dir_all(&out_dir);
+        let _ = foxhunt_gpu::precompile::init(&rt.join("pc_storage").join("shaders"), None);
+        let shaders_rpf = game_dir.join("shaders.rpf");
+        match std::fs::read(&shaders_rpf) {
+            Ok(data) => {
+                let mut found = 0usize;
+                for rec in foxhunt_game::sgd5::records(&data) {
+                    let Some(bytes) = rec.unpack() else { continue };
+                    let hash = blake3::hash(&bytes).to_hex();
+                    let short = &hash[..16];
+                    if targets.iter().any(|t| short.starts_with(t.as_str())) {
+                        found += 1;
+                        let name = rec.name.unwrap_or("<unnamed>");
+                        let c = foxhunt_shader::Container::parse(&bytes).ok();
+                        let native = c
+                            .as_ref()
+                            .and_then(|c| c.part(foxhunt_shader::FourCC::DXIL))
+                            .and_then(|p| foxhunt_shader::native_programs(p.data).ok())
+                            .and_then(|mut v| v.pop());
+                        let trans = foxhunt_shader::emit::translate(&bytes);
+                        println!(
+                            "FOUND hash={short} name={name} kind=0x{:02x} container={}B",
+                            rec.kind,
+                            bytes.len()
+                        );
+                        if let Some(np) = native {
+                            println!(
+                                "  native: stage={:?} wave64={} code={}B vgprs={} used={}",
+                                np.stage,
+                                np.wave64,
+                                np.code.len(),
+                                np.vgprs,
+                                np.used.len()
+                            );
+                        }
+                        match trans {
+                            Ok(hs) => {
+                                println!("  translated: dxil={}B", hs.dxil.len());
+                                let _ = std::fs::write(out_dir.join(format!("{short}.dxil")), &hs.dxil);
+                            }
+                            Err(e) => println!("  translate_err: {e}"),
+                        }
+                        let _ = std::fs::write(out_dir.join(format!("{short}.dxbc")), &bytes);
+                    }
+                }
+                println!("INSPECT_DONE found={found}");
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("Failed to read {}: {e}", shaders_rpf.display());
+                return Some(1);
+            }
+        }
+    }
     if let Some(pos) = args.iter().position(|a| a == "--precompile") {
         let game_dir = PathBuf::from(args.get(pos + 1).map(String::as_str).unwrap_or(""));
         let cache_dir = args

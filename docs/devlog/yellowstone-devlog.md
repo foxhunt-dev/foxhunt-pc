@@ -12,6 +12,8 @@
 
 | Preset / Resolution | Upscaler (Internal -> Output) | Raw In-Game FPS | Median / 95th / 99th / Max | Heavy ~8.5k-Draw City | CPU Prep | System RAM | Dropped Draws |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Series X + Ultra** (`1440p`, unrecorded, **DXIL Opt Wave 4**) | DLSS 4 Balanced Preset M + 20% NIS (`1488x832` -> `2560x1440`) | **`74.7–76.8 FPS`** (avg **`75.5`**) | **`13.3 / 14.0 / 14.5 / 14.7 ms`** (`69.0 FPS` 1% low) | **`49.5 FPS`** (`20.2 ms`, 8.1k draws) | **`1.7 ms`** | **`10.3 GB`** | **`0`** |
+| *Previous Series X + Ultra (`1440p`, Wave 3 / `bd2bec4`)* | *DLSS 4 Balanced Preset M + 20% NIS (`1488x832` -> `2560x1440`)* | *`69.8 FPS`* | *`14.4 / 15.8 / 16.3 / 16.7 ms`* (`61.3 FPS` 1% low) | *`~44–45 FPS`* | *`1.7 ms`* | *`10.3 GB`* | *`0`* |
 | **Series X + Ultra** (`1080p`, unrecorded, **Wave 2**) | DLSS 4 Quality (`1280x720` -> `1920x1080`) | **`88.5–89.7 FPS`** | **`11.4 / 13.1 / 13.7 / 14.6 ms`** | **`61.7 FPS`** (`15.3 ms` med) | **`1.7 ms`** | **`10.55 GB`** | **`0`** |
 | **Series X + Ultra** (`1440p`, unrecorded, **Wave 2**) | DLSS 4 Quality (`1712x960` -> `2560x1440`) | **`79.9 FPS`** | **`12.5 / 14.8 / 15.6 / 15.9 ms`** | **`63.0 FPS`** (`15.2 ms` med) | **`1.6 ms`** | **`10.70 GB`** | **`0`** |
 | *Previous Series X + Ultra (`1080p`, Wave 1)* | *DLSS 4 Quality (`1280x720` -> `1920x1080`)* | *`82.7–82.8 FPS`* | *`11.6 / 13.6 / 15.9 ms`* | *`61.3 FPS` (`15.2 ms` med)* | *`1.8–1.9 ms`* | *`9.38 GB`* | *`0`* |
@@ -63,6 +65,19 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 ---
 
 ## Devlog History
+
+### Entry 10 — `2026-12-09` · Universal Bit-Exact DXIL Shader Optimizer (Wave-Uniform LICM, Binding Hoisting, Known-Bound `UMin` Elision & `rawBufferLoad` Mask Narrowing)
+- **Analyzed the top GPU-bound translated console shaders via `dxc -dumpbin` (`YellowstoneLauncher --inspect-shaders`):**
+  - #1 heaviest shader (`compute 776d835da5ffa646`, `scattering_transmittance_system:CS_Gather_Classified_18`, `1.29–1.48 ms/frame`) executed `37` `createHandleFromHeap`, `15` `createHandleFromBinding`, and `189` `rawBufferLoad` calls inside nested volumetric raymarch loops, plus `345` `UMin` bounds clamps and `66/150` over-wide `mask=15` (`float4`) loads with dead upper lanes.
+- **Implemented four 100% bit-exact universal DXIL passes in `crates/foxhunt-shader/src/emit/bitcode/opt.rs` (accelerating all `25,753` retail shaders on both RTX 5090 & RTX 3090):**
+  1. **Entry Static-Binding Hoisting (`hoist_entry_bindings`):** hoists all constant-operand `createHandleFromBinding` + constant-property `annotateHandle` calls to entry block `0` (matching DXC's layout so `REUSE` deduplicates static bindings across branches and loops — `22 -> 12` on `776d835da5ffa646`).
+  2. **Wave-Uniform & Natural-Loop LICM (`hoist_loops`):** identifies reducible natural loops innermost-first, runs conservative wave-uniformity analysis (preventing any `nonUniform=false` lane-divergence UB and keeping outer-loop VGPR/UR pressure tight), and hoists loop-invariant descriptor handles, `SLOT_TABLES`/`SLOT_SHIFTS`/`SLOT_STRIDES` reads, `cbufferLoadLegacy`, `must_exec` non-trapping ops/reads, and compact-inner-loop (`<= 32` BBs) uniform immutable SRV reads into dedicated preheaders (`776d835da5ffa646` loop handles **`37 -> 0`**, loop bindings **`15 -> 0`**, loop `rawBufferLoad` **`189 -> 109`**, loop IR **`6,422 -> 5,659`** lines).
+  3. **Known-Upper-Bound (`max_u32`) `UMin` Elision & Nested Clamp Folding (`simplify`):** tracks conservative unsigned 32-bit upper bounds across shifts/masks/OR/select/ZExt/UMin and folds provably redundant `UMin(x, K)` clamps (`-21%` to `-44%` across top shaders: `345 -> 264` on `776d835da5ffa646`, `106 -> 76` on foliage `6539386abadf88c7`, `43 -> 32` on `456f02b52910aabc`).
+  4. **`rawBufferLoad` Prefix Mask Narrowing (`narrow_raw_loads`) + Bit-Exact `legacy_mul` Elision:** narrows `mask=15` (`float4`) loads to the tightest valid DXIL prefix (`1/3/7`) covering live `Extract` lanes (`66/150` narrowed on `776d835da5ffa646`, `9/18` on `456f02b52910aabc`) and drops provably redundant `v_mul_legacy_f32` zero-check selects on finite/non-negative operands and `Saturate(legacy_mul)`.
+- **Verified & Live A/B Benchmarked (`52/52` `foxhunt-shader` unit & live D3D12 GPU tests, `1/1` CTest, `25,753` retail shaders precompiled with zero failures):**
+  - **`compute 776d835da5ffa646`:** `1.29–1.48 ms` -> **`0.929–0.949 ms`** (**`-28% to -36%`**)
+  - **`pixel 456f02b52910aabc`:** `0.70 ms` -> **`0.579–0.591 ms`** (**`-16%`**)
+  - **Clean Unprofiled 1440p Series X Ultra (DLSS 4 Preset M + 20% NIS, FG OFF):** `69.8 FPS` -> **`74.7–76.8 FPS` (avg `75.5 FPS`, `+5.7 FPS` / `+8.2%`)**, median **`13.3 ms`** (`-1.1 ms`), 99th **`14.4–14.6 ms` (`69.0 FPS` 1% low, `+7.7 FPS`!)**, **worst single frame over 379 frames `14.7 ms`** (below 60 Hz budget!), `0` errors, `0` dropped draws.
 
 ### Entry 09 — `2026-12-09` · Native PC Experience Push: PlayStation/KBM Prompts, Raw Mouse-Look, Wave 3 Barrier Coalescing & 26,632 Offline-Precompiled DXIL Shaders
 - **Native PlayStation DualSense & PC Keyboard On-Screen Button Prompts (`foxhunt-game::prompts::hook`, `gpu_bridge`, `pc_platform.cpp`):**
