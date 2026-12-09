@@ -85,9 +85,16 @@ struct Title {
 
 static TITLE: OnceLock<Title> = OnceLock::new();
 
-/// What the icon movie is redrawn as, set once with the hook; key caps
-/// until then.
-static STYLE: OnceLock<Style> = OnceLock::new();
+/// What the icon movie is redrawn as, set once with the hook or resolved lazily
+/// on the first movie load via [`STYLE_RESOLVER`]. `None` = keep Xbox icons.
+static STYLE: OnceLock<Option<Style>> = OnceLock::new();
+
+/// Optional lazy resolver called on first icon-movie load (after HID/XInput init).
+static STYLE_RESOLVER: OnceLock<fn() -> Option<Style>> = OnceLock::new();
+
+fn resolve_style() -> Option<Style> {
+    *STYLE.get_or_init(|| STYLE_RESOLVER.get().and_then(|f| f()))
+}
 
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
@@ -193,10 +200,61 @@ pub unsafe fn install(
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
-    STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
+    STYLE.set(Some(style)).map_err(|_| Refused::AlreadyPlaced)?;
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
+    Ok(())
+}
+
+/// Installs the icon-movie prompt hook directly into a live Windows PE image
+/// (`game_pc_native.exe`) mapped at `image_base` (`image_size` bytes), resolving
+/// the desired [`Style`] lazily on the first movie load (`None` = keep Xbox icons).
+///
+/// # Safety
+///
+/// `image_base` is the mapped host PE image of the build `offsets` belong to,
+/// and no title UI thread has loaded the icon movie yet.
+pub unsafe fn install_in_host_image(
+    image_base: usize,
+    image_size: usize,
+    offsets: HookOffsets,
+    resolver: fn() -> Option<Style>,
+) -> Result<(), Refused> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+
+    let assign_off = offsets.string_assign.0 as usize;
+    let slot_off = offsets.movie_address_builder.0 as usize;
+    if image_base == 0 || assign_off >= image_size || slot_off.saturating_add(8) > image_size {
+        return Err(Refused::NotATitlePointer);
+    }
+    let assign_string = image_base + assign_off;
+    let slot_ptr = (image_base + slot_off) as *mut usize;
+    // SAFETY: verified within mapped image bounds.
+    let build_address = unsafe { slot_ptr.read_unaligned() };
+    if build_address < image_base || build_address >= image_base.saturating_add(image_size) {
+        return Err(Refused::NotATitlePointer);
+    }
+    let title = unsafe {
+        Title {
+            build_address: std::mem::transmute::<usize, BuildAddress>(build_address),
+            assign_string: std::mem::transmute::<usize, AssignString>(assign_string),
+        }
+    };
+    TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
+    STYLE_RESOLVER.set(resolver).map_err(|_| Refused::AlreadyPlaced)?;
+    let hook: BuildAddress = movie_address;
+    let mut old_prot: u32 = 0;
+    // SAFETY: temporarily makes the 8-byte function pointer slot writable, swaps it, restores protection.
+    let ok = unsafe { VirtualProtect(slot_ptr.cast(), 8, PAGE_READWRITE, &mut old_prot) };
+    if ok == 0 {
+        return Err(Refused::NotATitlePointer);
+    }
+    unsafe {
+        slot_ptr.write_unaligned(hook as usize);
+        let mut _ignored: u32 = 0;
+        VirtualProtect(slot_ptr.cast(), 8, old_prot, &mut _ignored);
+    }
     Ok(())
 }
 
@@ -329,9 +387,11 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             return None;
         }
     }
+    let Some(style) = resolve_style() else {
+        return None;
+    };
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
     let warning = match style.redraw(&original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
@@ -418,13 +478,14 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
-            Style::KeyCaps => {
+        match resolve_style() {
+            Some(Style::KeyCaps) => {
                 tracing::info!("prompts: the title loads the icon movie with key caps");
             }
-            Style::PlayStation => {
+            Some(Style::PlayStation) => {
                 tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
             }
+            None => {}
         }
     }
 }

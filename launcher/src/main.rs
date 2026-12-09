@@ -17,7 +17,8 @@ use foxhunt_gpu::nvprofile::{
 use foxhunt_gpu::precompile::GpuInfo;
 
 use crate::config::{
-    ConsoleMode, DisplayMode, GpuPreset, GraphicsProfile, LauncherConfig, UpscalerMode,
+    ConsoleMode, DisplayMode, DlssPreset, GpuPreset, GraphicsProfile, LauncherConfig, PromptStyle,
+    UpscalerMode,
 };
 use crate::precompile::{Phase, PrecompileHandle};
 
@@ -353,7 +354,10 @@ impl YellowstoneApp {
             .env("YS_GRAPHICS_PROFILE", self.cfg.graphics_profile.env_val())
             .env("YS_RESOLUTION", self.cfg.resolution_str())
             .env("YS_STORAGE_DIR", &storage_dir)
+            .env("YS_PROMPTS", self.cfg.prompt_style.env_val())
+            .env("YS_MOUSE_SENS", format!("{:.2}", self.cfg.mouse_sens.clamp(0.1, 10.0)))
             .env("FOXHUNT_UPSCALER_SCALE", self.cfg.upscaler.env_scale())
+            .env("FOXHUNT_DLSS_PRESET", self.cfg.dlss_preset.env_val())
             .env("FOXHUNT_SHARPENING", format!("{:.2}", self.cfg.sharpness.clamp(0.0, 1.0)))
             .env("FOXHUNT_DISPLAY_MODE", self.cfg.display_mode.env_val())
             .env("FOXHUNT_HUD", if self.cfg.hud_enabled { "1" } else { "0" })
@@ -840,6 +844,52 @@ impl eframe::App for YellowstoneApp {
                                                 (28672, "28 GB (RTX 5090)"),
                                             ] {
                                                 if ui.selectable_value(&mut self.cfg.vram_cap_mb, mb, lbl).changed() {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+
+                                    ui.label("Button Prompts:");
+                                    egui::ComboBox::from_id_salt("prompts_combo")
+                                        .selected_text(self.cfg.prompt_style.label())
+                                        .width(185.0)
+                                        .show_ui(ui, |ui| {
+                                            for style in [
+                                                PromptStyle::Auto,
+                                                PromptStyle::PlayStation,
+                                                PromptStyle::Keyboard,
+                                                PromptStyle::Xbox,
+                                            ] {
+                                                if ui
+                                                    .selectable_value(&mut self.cfg.prompt_style, style, style.label())
+                                                    .changed()
+                                                {
+                                                    let _ = self.cfg.save(&self.runtime_dir);
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+
+                                    ui.label("Mouse Look (F8):");
+                                    let mut sens_pct = (self.cfg.mouse_sens * 100.0).round() as i32;
+                                    if ui
+                                        .add(egui::Slider::new(&mut sens_pct, 25..=300).suffix("%"))
+                                        .changed()
+                                    {
+                                        self.cfg.mouse_sens = (sens_pct as f32) / 100.0;
+                                        let _ = self.cfg.save(&self.runtime_dir);
+                                    }
+
+                                    ui.label("DLSS Model:");
+                                    egui::ComboBox::from_id_salt("dlss_preset_combo")
+                                        .selected_text(self.cfg.dlss_preset.label())
+                                        .width(185.0)
+                                        .show_ui(ui, |ui| {
+                                            for p in [DlssPreset::M, DlssPreset::K, DlssPreset::E] {
+                                                if ui
+                                                    .selectable_value(&mut self.cfg.dlss_preset, p, p.label())
+                                                    .changed()
+                                                {
                                                     changed = true;
                                                 }
                                             }

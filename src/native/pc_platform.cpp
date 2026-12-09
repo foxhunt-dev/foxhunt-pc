@@ -1725,28 +1725,128 @@ GiPadState gi_sample_pad_locked(const std::vector<GiKeyState>& keys, uint64_t no
         }
     }
 
-    // 2) Overlay PC keyboard stand-in gamepad controls whenever keys are pressed in our focused window.
+    // 2) Overlay PC keyboard + native raw mouse camera controls whenever our window is focused.
     auto key_on = [&keys](uint8_t vk) -> float {
         for (const auto& k : keys) {
             if (k.virtual_key == vk) return 1.0f;
         }
         return 0.0f;
     };
+    const bool focused = gi_process_has_focus();
+    const bool pad_active = g_gi.xinput_connected || [&]() {
+        std::lock_guard<std::mutex> lk(g_ps_hid.mtx);
+        return g_ps_hid.connected;
+    }();
+
+    // Native PC Mouse-Look toggle (F8 toggles cursor lock on/off; automatically releases on Alt-Tab / Esc).
+    static bool s_mouse_look = false;
+    static bool s_f8_prev = false;
+    static float s_mouse_sens = []() -> float {
+        char buf[32] = {};
+        if (GetEnvironmentVariableA("YS_MOUSE_SENS", buf, sizeof(buf)) > 0) {
+            const float v = std::strtof(buf, nullptr);
+            if (v >= 0.1f && v <= 10.0f) return v;
+        }
+        return 1.0f;
+    }();
+    static float s_smooth_mx = 0.0f;
+    static float s_smooth_my = 0.0f;
+
+    if (!focused) {
+        if (s_mouse_look) {
+            s_mouse_look = false;
+            ClipCursor(nullptr);
+            while (ShowCursor(TRUE) < 0) {}
+        }
+        s_smooth_mx = 0.0f;
+        s_smooth_my = 0.0f;
+    } else {
+        const bool f8_down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        if (f8_down && !s_f8_prev) {
+            s_mouse_look = !s_mouse_look;
+            if (s_mouse_look) {
+                HWND fg = GetForegroundWindow();
+                RECT rc{};
+                if (fg && GetClientRect(fg, &rc)) {
+                    POINT tl{rc.left, rc.top}, br{rc.right, rc.bottom};
+                    ClientToScreen(fg, &tl);
+                    ClientToScreen(fg, &br);
+                    RECT clip{tl.x, tl.y, br.x, br.y};
+                    ClipCursor(&clip);
+                    SetCursorPos((tl.x + br.x) / 2, (tl.y + br.y) / 2);
+                }
+                while (ShowCursor(FALSE) >= 0) {}
+                plat_logf("[INPUT] Native PC Mouse-Look ON (F8 or Esc to release)");
+            } else {
+                ClipCursor(nullptr);
+                while (ShowCursor(TRUE) < 0) {}
+                plat_logf("[INPUT] Native PC Mouse-Look OFF");
+            }
+        }
+        s_f8_prev = f8_down;
+
+        if (s_mouse_look && (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+            s_mouse_look = false;
+            ClipCursor(nullptr);
+            while (ShowCursor(TRUE) < 0) {}
+        }
+
+        if (s_mouse_look) {
+            HWND fg = GetForegroundWindow();
+            RECT rc{};
+            POINT cur{};
+            if (fg && GetClientRect(fg, &rc) && GetCursorPos(&cur)) {
+                POINT tl{rc.left, rc.top}, br{rc.right, rc.bottom};
+                ClientToScreen(fg, &tl);
+                ClientToScreen(fg, &br);
+                const int cx = (tl.x + br.x) / 2;
+                const int cy = (tl.y + br.y) / 2;
+                const float dx = static_cast<float>(cur.x - cx);
+                const float dy = static_cast<float>(cur.y - cy);
+                if (dx != 0.0f || dy != 0.0f) {
+                    SetCursorPos(cx, cy);
+                }
+                // Convert pixel delta into responsive right-stick deflection with mild smoothing.
+                const float gain = 0.032f * s_mouse_sens;
+                const float tx = std::clamp(dx * gain, -1.0f, 1.0f);
+                const float ty = std::clamp(-dy * gain, -1.0f, 1.0f);
+                s_smooth_mx = s_smooth_mx * 0.35f + tx * 0.65f;
+                s_smooth_my = s_smooth_my * 0.35f + ty * 0.65f;
+                if (std::fabs(s_smooth_mx) > 0.01f) pad.right_x = std::clamp(pad.right_x + s_smooth_mx, -1.0f, 1.0f);
+                if (std::fabs(s_smooth_my) > 0.01f) pad.right_y = std::clamp(pad.right_y + s_smooth_my, -1.0f, 1.0f);
+            }
+        } else {
+            s_smooth_mx = 0.0f;
+            s_smooth_my = 0.0f;
+        }
+
+        // Mouse buttons -> Shoot/Aim/Look-Behind when mouse-look is active or no controller is plugged in.
+        if (s_mouse_look || !pad_active) {
+            if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) pad.right_trigger = 1.0f;
+            if ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) pad.left_trigger  = 1.0f;
+            if ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0) pad.buttons |= kGiBtnRStick;
+        }
+    }
+
     if (!keys.empty()) {
-        if (key_on(VK_ESCAPE) > 0.0f) pad.buttons |= kGiBtnMenu;
-        if (key_on(VK_TAB)    > 0.0f) pad.buttons |= kGiBtnView;
-        if (key_on(VK_RETURN) > 0.0f) pad.buttons |= kGiBtnA;
-        if (key_on(VK_BACK)   > 0.0f) pad.buttons |= kGiBtnB;
-        if (key_on('X')       > 0.0f) pad.buttons |= kGiBtnX;
-        if (key_on('Y')       > 0.0f) pad.buttons |= kGiBtnY;
-        if (key_on(VK_UP)     > 0.0f) pad.buttons |= kGiBtnUp;
-        if (key_on(VK_DOWN)   > 0.0f) pad.buttons |= kGiBtnDown;
-        if (key_on(VK_LEFT)   > 0.0f) pad.buttons |= kGiBtnLeft;
-        if (key_on(VK_RIGHT)  > 0.0f) pad.buttons |= kGiBtnRight;
-        if (key_on('Q')       > 0.0f) pad.buttons |= kGiBtnLB;
-        if (key_on('E')       > 0.0f) pad.buttons |= kGiBtnRB;
-        if (key_on('F')       > 0.0f) pad.buttons |= kGiBtnLStick;
-        if (key_on('H')       > 0.0f) pad.buttons |= kGiBtnRStick;
+        if (key_on(VK_ESCAPE)   > 0.0f) pad.buttons |= kGiBtnMenu;
+        if (key_on(VK_TAB)      > 0.0f) pad.buttons |= kGiBtnView;
+        if (key_on(VK_RETURN)   > 0.0f) pad.buttons |= kGiBtnA;
+        if (key_on(VK_SPACE)    > 0.0f) pad.buttons |= kGiBtnA;
+        if (key_on(VK_LSHIFT)   > 0.0f) pad.buttons |= kGiBtnA;
+        if (key_on(VK_BACK)     > 0.0f) pad.buttons |= kGiBtnB;
+        if (key_on('R')         > 0.0f) pad.buttons |= kGiBtnB;
+        if (key_on('X')         > 0.0f) pad.buttons |= kGiBtnX;
+        if (key_on('Y')         > 0.0f) pad.buttons |= kGiBtnY;
+        if (key_on('F')         > 0.0f) pad.buttons |= kGiBtnY;
+        if (key_on(VK_UP)       > 0.0f) pad.buttons |= kGiBtnUp;
+        if (key_on(VK_DOWN)     > 0.0f) pad.buttons |= kGiBtnDown;
+        if (key_on(VK_LEFT)     > 0.0f) pad.buttons |= kGiBtnLeft;
+        if (key_on(VK_RIGHT)    > 0.0f) pad.buttons |= kGiBtnRight;
+        if (key_on('Q')         > 0.0f) pad.buttons |= kGiBtnLB;
+        if (key_on('E')         > 0.0f) pad.buttons |= kGiBtnRB;
+        if (key_on(VK_LCONTROL) > 0.0f) pad.buttons |= kGiBtnLStick;
+        if (key_on('H')         > 0.0f) pad.buttons |= kGiBtnRStick;
 
         const float kb_lt = key_on('Z');
         const float kb_rt = key_on('C');
@@ -1959,6 +2059,31 @@ uint32_t __stdcall gir_key_state(const GiReading* r, uint32_t count, GiKeyState*
     if (n > 0u) std::memcpy(out, r->keys.data(), n * sizeof(GiKeyState));
     return static_cast<uint32_t>(n);
 }
+struct GiMouseState {
+    uint32_t buttons;
+    int64_t  position_x;
+    int64_t  position_y;
+    int64_t  wheel_x;
+    int64_t  wheel_y;
+};
+
+bool __stdcall gir_mouse_state(const GiReading* r, GiMouseState* out) {
+    if (!r || !out) return false;
+    std::memset(out, 0, sizeof(GiMouseState));
+    if (!gi_process_has_focus()) return false;
+    POINT pt{};
+    if (GetCursorPos(&pt)) {
+        out->position_x = pt.x;
+        out->position_y = pt.y;
+    }
+    if ((GetAsyncKeyState(VK_LBUTTON)  & 0x8000) != 0) out->buttons |= 0x01u;
+    if ((GetAsyncKeyState(VK_RBUTTON)  & 0x8000) != 0) out->buttons |= 0x02u;
+    if ((GetAsyncKeyState(VK_MBUTTON)  & 0x8000) != 0) out->buttons |= 0x04u;
+    if ((GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0) out->buttons |= 0x08u;
+    if ((GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0) out->buttons |= 0x10u;
+    return true;
+}
+
 bool __stdcall gir_gamepad_state(const GiReading* r, GiPadState* out) {
     if (!r || r->kind != kGiKindGamepad || !out) return false;
     *out = r->pad;
@@ -1983,7 +2108,7 @@ const void* const kGiReadingVtable[25] = {
     reinterpret_cast<const void*>(&gir_zero),          // 0x68
     reinterpret_cast<const void*>(&gir_key_count),     // 0x70 GetKeyCount
     reinterpret_cast<const void*>(&gir_key_state),     // 0x78 GetKeyState
-    reinterpret_cast<const void*>(&gir_zero),          // 0x80 GetMouseState
+    reinterpret_cast<const void*>(&gir_mouse_state),   // 0x80 GetMouseState
     reinterpret_cast<const void*>(&gir_zero),          // 0x88 GetTouchCount
     reinterpret_cast<const void*>(&gir_zero),          // 0x90 GetTouchState
     reinterpret_cast<const void*>(&gir_zero),          // 0x98 GetMotionState
@@ -2533,6 +2658,32 @@ void pc_platform_set_logger(PlatformLogFn fn) {
 
 uint64_t pc_platform_fast_core_mask() {
     return static_cast<uint64_t>(g_fast_core_mask);
+}
+
+uint32_t pc_platform_detected_pad_kind() {
+    {
+        std::lock_guard<std::mutex> lk(g_gi.mtx);
+        gi_ensure_init_locked();
+        if (g_gi.xinput_get) {
+            GiXInputState xs{};
+            for (DWORD s = 0; s < 4u; ++s) {
+                if (g_gi.xinput_get(s, &xs) == ERROR_SUCCESS) {
+                    return 1u; // Xbox / XInput
+                }
+            }
+        }
+    }
+    // Give the background DualSense/DS4 HID thread a brief window if it just started.
+    for (int tries = 0; tries < 6; ++tries) {
+        {
+            std::lock_guard<std::mutex> lk(g_ps_hid.mtx);
+            if (g_ps_hid.connected) {
+                return 2u; // PlayStation DualSense / DualSense Edge / DS4
+            }
+        }
+        Sleep(15u);
+    }
+    return 0u; // Keyboard & Mouse
 }
 
 uint32_t pc_platform_hook_host_loadlibrary(HMODULE host_module, HMODULE self_module) {

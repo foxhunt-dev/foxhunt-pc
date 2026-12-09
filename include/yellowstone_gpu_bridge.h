@@ -80,6 +80,7 @@ void     ys_gpu_tablefill_persistent(uintptr_t objects, size_t count, uintptr_t 
 uint64_t ys_gpu_presented_frames(void);
 uint32_t ys_gpu_subrender_expanded(void);
 void     ys_gpu_set_frame_thread_mask(uint64_t affinity_mask);
+uint32_t ys_gpu_install_prompt_hooks(uintptr_t image_base, size_t image_size, uint32_t (*pad_detector)(void));
 
 int32_t  ys_gpu_decode_bcpack(uint8_t bc_fmt, const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len);
 HRESULT  ys_gpu_xg_suggest_swizzle(const void* desc, uint32_t flags, uint32_t* out_layout);

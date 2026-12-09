@@ -64,6 +64,19 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 09 — `2026-12-09` · Native PC Experience Push: PlayStation/KBM Prompts, Raw Mouse-Look, Wave 3 Barrier Coalescing & 26,632 Offline-Precompiled DXIL Shaders
+- **Native PlayStation DualSense & PC Keyboard On-Screen Button Prompts (`foxhunt-game::prompts::hook`, `gpu_bridge`, `pc_platform.cpp`):**
+  - Added live PE host-image installation (`install_in_host_image`) hooked into RAGE's Scaleform icon movie (`0x062F3388` / `0x00EBBA60`) with lazy input-device auto-detection (`YS_PROMPTS=auto|playstation|keyboard|xbox`): automatically draws crisp **PlayStation DualSense symbols (`✕ ○ □ △ L1 R1 L2 R2 L3 R3 Options Touchpad D-Pad`)** when a DualSense/DS4 is connected, **PC Keyboard Keycaps** when playing on KBM, or native Xbox icons when an XInput pad is connected.
+- **Native PC Raw Mouse Camera Look (`F8`) & Ergonomic KBM Controls (`pc_platform.cpp`):**
+  - Implemented real `IGameInputReading::GetMouseState` (`0x80`), smooth cursor-locked raw mouse look (`F8` toggle, `Esc`/focus-loss auto-release, configurable `YS_MOUSE_SENS` slider), LMB/RMB shoot & aim, MMB look-behind, and PC bindings (`WASD`, `Space`/`Shift`, `Ctrl`, `F` enter vehicle, `R` reload, `Q`/`E`).
+- **Wave 3 D3D12 Pipeline Optimizations & Opt-In Hardware DRED (`barriers.rs`, `host.rs`, `list.rs`, `rt.rs`):**
+  - Implemented cross-call deferred `BarrierX` coalescing (`Pending` batch on `HostList` with texture-conflict guards and bidirectional global + per-resource buffer subsumption before draws/dispatches/copies/clears/resolves/close).
+  - Removed unnecessary copy-queue fence wait from the `execute_own` swapchain Present copy fast path.
+  - Switched hardware DRED back to opt-in (`FOXHUNT_D3D12_DRED=1`) now that the 2048 MiB NVIDIA Shader Heap crash fix is active — lifting raw **1440p Series X Ultra + DLSS 4 Preset M + 20% NIS HDR Sharpening (Frame Gen OFF)** from `59.2 FPS` -> **`70.1 FPS` (`+18.4%` raw FPS, `14.3 ms` med, `16.0 ms` 99th / `62.5 FPS` 1% low, `16.5 ms` worst frame, `10.34 GB` RAM, `0` dropped draws)**.
+- **100% Offline `shaders.rpf` Precompilation & DLSS Model Selector (`launcher/`):**
+  - Skipped non-shader `.ttpf` terrain texture packs & media archives in `launcher/src/precompile.rs`, cutting warm full-folder scans to **`8.6s` (`36/36` files)** and precompiling **`26,632` native PC DXIL SM 6.6 shaders** on disk (zero runtime GFX10 translation left in `shaders.rpf`).
+  - Added **Button Prompts**, **Mouse Look Sensitivity**, and **DLSS Model (`Preset M` Sharpest Transformer v2 / `Preset K` Balanced Transformer / `Preset E` Fastest Raw FPS CNN)** controls to `YellowstoneLauncher.exe` and refreshed `Yellowstone-PC-RTX3090.zip`.
+
 ### Entry 08 — `2026-12-09` · Hardware DRED Root-Cause Diagnosis & Automatic NVIDIA 2048 MiB Shader Heap Fix
 - **100% root-caused the ~10-minute open-world `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` crash via hardware DRED:**
   - Always-on hardware DRED (`gpu_trace_crash3_dred_backup.log`, frame `28,800` / ~10 min live play) printed the exact smoking gun:

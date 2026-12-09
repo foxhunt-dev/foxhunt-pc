@@ -84,6 +84,10 @@ HRESULT pc_d3d12_create_device(PcRenderer* renderer, void* adapter, const uint32
 /// Returns the detected fast L3/V-Cache/P-core affinity mask (0 if uniform/free).
 uint64_t pc_platform_fast_core_mask();
 
+/// Detects the active PC input device for button prompts:
+/// 0 = Keyboard/Mouse (no pad), 1 = Xbox/XInput, 2 = PlayStation DualSense/DS4.
+uint32_t pc_platform_detected_pad_kind();
+
 } // namespace yellowstone::pc
 
 #endif // _WIN32

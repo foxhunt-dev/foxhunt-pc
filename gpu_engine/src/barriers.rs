@@ -803,170 +803,7 @@ impl Read {
             self.buffers.clear();
             return;
         }
-        #[inline]
-        fn expand_sync(s: u32) -> u32 {
-            let mut bits = s;
-            if bits & SYNC_ALL_SHADING != 0 {
-                // VERTEX_SHADING (0x8) | PIXEL_SHADING (0x10) | COMPUTE_SHADING (0x80)
-                bits |= 0x8 | 0x10 | 0x80;
-            }
-            if bits & 0x2 != 0 {
-                // SYNC_DRAW covers INDEX_INPUT..RENDER_TARGET (0x4..0x40)
-                bits |= 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
-            }
-            bits
-        }
-        #[inline]
-        fn sync_covers(wider: u32, narrower: u32) -> bool {
-            wider == SYNC_ALL || (expand_sync(wider) & expand_sync(narrower)) == expand_sync(narrower)
-        }
-        #[inline]
-        fn access_covers(wider: u32, narrower: u32) -> bool {
-            if narrower == ACCESS_NO_ACCESS {
-                return true;
-            }
-            if wider == ACCESS_NO_ACCESS {
-                return false;
-            }
-            wider == ACCESS_COMMON || (wider & narrower) == narrower
-        }
-        #[inline]
-        fn subsumes(a: Global, b: Global) -> bool {
-            sync_covers(a.sync[0], b.sync[0])
-                && sync_covers(a.sync[1], b.sync[1])
-                && access_covers(a.access[0], b.access[0])
-                && access_covers(a.access[1], b.access[1])
-        }
-        let merge_access = |a: u32, b: u32| -> u32 {
-            if a == ACCESS_COMMON || b == ACCESS_COMMON {
-                ACCESS_COMMON
-            } else {
-                a | b
-            }
-        };
-        if self.kept.len() > 1 {
-            let mut out_len = 0usize;
-            for i in 0..self.kept.len() {
-                let g = self.kept[i];
-                let mut merged_into_existing = false;
-                let mut merged_idx = 0usize;
-                for j in 0..out_len {
-                    let e = self.kept[j];
-                    if subsumes(e, g) {
-                        merged_into_existing = true;
-                        merged_idx = usize::MAX;
-                        break;
-                    }
-                    if e.sync == g.sync {
-                        let candidate = Global {
-                            sync: e.sync,
-                            access: [
-                                merge_access(e.access[0], g.access[0]),
-                                merge_access(e.access[1], g.access[1]),
-                            ],
-                        };
-                        if candidate.global_takes() {
-                            self.kept[j] = candidate;
-                            merged_into_existing = true;
-                            merged_idx = j;
-                            break;
-                        }
-                    }
-                }
-                if merged_into_existing {
-                    if merged_idx != usize::MAX {
-                        let widened = self.kept[merged_idx];
-                        let mut write = 0usize;
-                        for k in 0..out_len {
-                            if k == merged_idx || !subsumes(widened, self.kept[k]) {
-                                self.kept[write] = self.kept[k];
-                                write += 1;
-                            }
-                        }
-                        out_len = write;
-                    }
-                } else {
-                    // Remove any earlier kept entries subsumed by the new entry `g`.
-                    let mut write = 0usize;
-                    for k in 0..out_len {
-                        if !subsumes(g, self.kept[k]) {
-                            self.kept[write] = self.kept[k];
-                            write += 1;
-                        }
-                    }
-                    self.kept[write] = g;
-                    out_len = write + 1;
-                }
-            }
-            self.kept.truncate(out_len);
-        }
-        if !self.buffers.is_empty() {
-            // Drop any buffer barrier already subsumed by a kept global barrier,
-            // and coalesce/subsume buffer barriers targeting the same host resource.
-            let mut out_len = 0usize;
-            for i in 0..self.buffers.len() {
-                let b = self.buffers[i];
-                let bg = Global { sync: b.sync, access: b.access };
-                if self.kept.iter().any(|&g| subsumes(g, bg)) {
-                    continue;
-                }
-                let mut merged_into_existing = false;
-                let mut merged_idx = 0usize;
-                for j in 0..out_len {
-                    let e = self.buffers[j];
-                    if e.resource != b.resource {
-                        continue;
-                    }
-                    let eg = Global { sync: e.sync, access: e.access };
-                    if subsumes(eg, bg) {
-                        merged_into_existing = true;
-                        merged_idx = usize::MAX;
-                        break;
-                    }
-                    if e.sync == b.sync {
-                        self.buffers[j].access = [
-                            merge_access(e.access[0], b.access[0]),
-                            merge_access(e.access[1], b.access[1]),
-                        ];
-                        merged_into_existing = true;
-                        merged_idx = j;
-                        break;
-                    }
-                }
-                if merged_into_existing {
-                    if merged_idx != usize::MAX {
-                        let widened = self.buffers[merged_idx];
-                        let wg = Global { sync: widened.sync, access: widened.access };
-                        let mut write = 0usize;
-                        for k in 0..out_len {
-                            let ek = self.buffers[k];
-                            if k == merged_idx
-                                || ek.resource != widened.resource
-                                || !subsumes(wg, Global { sync: ek.sync, access: ek.access })
-                            {
-                                self.buffers[write] = ek;
-                                write += 1;
-                            }
-                        }
-                        out_len = write;
-                    }
-                } else {
-                    let mut write = 0usize;
-                    for k in 0..out_len {
-                        let ek = self.buffers[k];
-                        if ek.resource != b.resource
-                            || !subsumes(bg, Global { sync: ek.sync, access: ek.access })
-                        {
-                            self.buffers[write] = ek;
-                            write += 1;
-                        }
-                    }
-                    self.buffers[write] = b;
-                    out_len = write + 1;
-                }
-            }
-            self.buffers.truncate(out_len);
-        }
+        compact_entries(&mut self.kept, &mut self.buffers);
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -1287,6 +1124,232 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
 }
 
+/// Bidirectional global + per-resource buffer barrier subsumption and coalescing,
+/// shared by both single-call [`Read::compact_globals`] and cross-call [`Pending::flush`].
+fn compact_entries(kept: &mut Vec<Global>, buffers: &mut Vec<Buffer>) {
+    if kept.contains(&FULL) {
+        kept.clear();
+        kept.push(FULL);
+        buffers.clear();
+        return;
+    }
+    #[inline]
+    fn expand_sync(s: u32) -> u32 {
+        let mut bits = s;
+        if bits & SYNC_ALL_SHADING != 0 {
+            bits |= 0x8 | 0x10 | 0x80;
+        }
+        if bits & 0x2 != 0 {
+            bits |= 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
+        }
+        bits
+    }
+    #[inline]
+    fn sync_covers(wider: u32, narrower: u32) -> bool {
+        wider == SYNC_ALL || (expand_sync(wider) & expand_sync(narrower)) == expand_sync(narrower)
+    }
+    #[inline]
+    fn access_covers(wider: u32, narrower: u32) -> bool {
+        if narrower == ACCESS_NO_ACCESS {
+            return true;
+        }
+        if wider == ACCESS_NO_ACCESS {
+            return false;
+        }
+        wider == ACCESS_COMMON || (wider & narrower) == narrower
+    }
+    #[inline]
+    fn subsumes(a: Global, b: Global) -> bool {
+        sync_covers(a.sync[0], b.sync[0])
+            && sync_covers(a.sync[1], b.sync[1])
+            && access_covers(a.access[0], b.access[0])
+            && access_covers(a.access[1], b.access[1])
+    }
+    let merge_access = |a: u32, b: u32| -> u32 {
+        if a == ACCESS_COMMON || b == ACCESS_COMMON {
+            ACCESS_COMMON
+        } else {
+            a | b
+        }
+    };
+    if kept.len() > 1 {
+        let mut out_len = 0usize;
+        for i in 0..kept.len() {
+            let g = kept[i];
+            let mut merged_into_existing = false;
+            let mut merged_idx = 0usize;
+            for j in 0..out_len {
+                let e = kept[j];
+                if subsumes(e, g) {
+                    merged_into_existing = true;
+                    merged_idx = usize::MAX;
+                    break;
+                }
+                if e.sync == g.sync {
+                    let candidate = Global {
+                        sync: e.sync,
+                        access: [
+                            merge_access(e.access[0], g.access[0]),
+                            merge_access(e.access[1], g.access[1]),
+                        ],
+                    };
+                    if candidate.global_takes() {
+                        kept[j] = candidate;
+                        merged_into_existing = true;
+                        merged_idx = j;
+                        break;
+                    }
+                }
+            }
+            if merged_into_existing {
+                if merged_idx != usize::MAX {
+                    let widened = kept[merged_idx];
+                    let mut write = 0usize;
+                    for k in 0..out_len {
+                        if k == merged_idx || !subsumes(widened, kept[k]) {
+                            kept[write] = kept[k];
+                            write += 1;
+                        }
+                    }
+                    out_len = write;
+                }
+            } else {
+                let mut write = 0usize;
+                for k in 0..out_len {
+                    if !subsumes(g, kept[k]) {
+                        kept[write] = kept[k];
+                        write += 1;
+                    }
+                }
+                kept[write] = g;
+                out_len = write + 1;
+            }
+        }
+        kept.truncate(out_len);
+    }
+    if !buffers.is_empty() {
+        let mut out_len = 0usize;
+        for i in 0..buffers.len() {
+            let b = buffers[i];
+            let bg = Global { sync: b.sync, access: b.access };
+            if kept.iter().any(|&g| subsumes(g, bg)) {
+                continue;
+            }
+            let mut merged_into_existing = false;
+            let mut merged_idx = 0usize;
+            for j in 0..out_len {
+                let e = buffers[j];
+                if e.resource != b.resource {
+                    continue;
+                }
+                let eg = Global { sync: e.sync, access: e.access };
+                if subsumes(eg, bg) {
+                    merged_into_existing = true;
+                    merged_idx = usize::MAX;
+                    break;
+                }
+                if e.sync == b.sync {
+                    buffers[j].access = [
+                        merge_access(e.access[0], b.access[0]),
+                        merge_access(e.access[1], b.access[1]),
+                    ];
+                    merged_into_existing = true;
+                    merged_idx = j;
+                    break;
+                }
+            }
+            if merged_into_existing {
+                if merged_idx != usize::MAX {
+                    let widened = buffers[merged_idx];
+                    let wg = Global { sync: widened.sync, access: widened.access };
+                    let mut write = 0usize;
+                    for k in 0..out_len {
+                        let ek = buffers[k];
+                        if k == merged_idx
+                            || ek.resource != widened.resource
+                            || !subsumes(wg, Global { sync: ek.sync, access: ek.access })
+                        {
+                            buffers[write] = ek;
+                            write += 1;
+                        }
+                    }
+                    out_len = write;
+                }
+            } else {
+                let mut write = 0usize;
+                for k in 0..out_len {
+                    let ek = buffers[k];
+                    if ek.resource != b.resource
+                        || !subsumes(bg, Global { sync: ek.sync, access: ek.access })
+                    {
+                        buffers[write] = ek;
+                        write += 1;
+                    }
+                }
+                buffers[write] = b;
+                out_len = write + 1;
+            }
+        }
+        buffers.truncate(out_len);
+    }
+}
+
+/// Accumulated adjacent `BarrierX` entries on a [`HostList`], coalesced and
+/// flushed as a single `ID3D12GraphicsCommandList7::Barrier` call right before
+/// the next GPU work op, copy, clear, resolve, or list close.
+#[derive(Default)]
+pub(crate) struct Pending {
+    kept: Vec<Global>,
+    buffers: Vec<Buffer>,
+    textures: Vec<Texture>,
+    calls: u32,
+}
+
+// SAFETY: `Pending` holds raw `ID3D12Resource*` pointers kept alive by `HostList`.
+unsafe impl Send for Pending {}
+
+impl Pending {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.kept.is_empty() && self.buffers.is_empty() && self.textures.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.kept.clear();
+        self.buffers.clear();
+        self.textures.clear();
+        self.calls = 0;
+    }
+
+    #[inline]
+    pub(crate) fn has_texture_conflict(&self, incoming: &[Texture]) -> bool {
+        if self.textures.is_empty() || incoming.is_empty() {
+            return false;
+        }
+        incoming
+            .iter()
+            .any(|t| self.textures.iter().any(|p| p.resource == t.resource))
+    }
+
+    pub(crate) fn push(&mut self, kept: &[Global], buffers: &[Buffer], textures: &[Texture]) {
+        self.kept.extend_from_slice(kept);
+        self.buffers.extend_from_slice(buffers);
+        self.textures.extend_from_slice(textures);
+        self.calls += 1;
+    }
+
+    pub(crate) fn flush(&mut self, list7: &ID3D12GraphicsCommandList7) {
+        if self.is_empty() {
+            return;
+        }
+        if self.calls > 1 {
+            compact_entries(&mut self.kept, &mut self.buffers);
+        }
+        record(list7, &self.kept, &self.buffers, &self.textures);
+        self.clear();
+    }
+}
+
 /// One `Barrier` call of the global barriers `globals`, targeted buffer
 /// barriers `buffers`, and texture barriers `textures` (not all empty), a
 /// group of each kind there is.
@@ -1370,27 +1433,46 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !read.textures.is_empty() {
             list.stated_batch(&read.textures, &read.copies, &read.says);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
-        }
-        if !read.buf_holds.is_empty() {
-            for shadow in &read.buf_holds {
-                list.hold_copy(shadow);
+        if !read.twins.is_empty() {
+            list.flush_barriers();
+            for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+                list.twin_out(&read.copies[*at], twin, *sub);
             }
-        }
-        if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
-            list.mark_gpu_op();
-            record(&list.list7, &read.kept, &read.buffers, &read.textures);
-            #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
-            if read.orders_indirect {
-                list.note_orders_indirect();
+            if !read.buf_holds.is_empty() {
+                for shadow in &read.buf_holds {
+                    list.hold_copy(shadow);
+                }
             }
-        }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
+            if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                list.mark_gpu_op();
+                record(&list.list7, &read.kept, &read.buffers, &read.textures);
+                #[cfg(feature = "diagnostics")]
+                recorded(list, stats::SITE_TITLE);
+                if read.orders_indirect {
+                    list.note_orders_indirect();
+                }
+            }
+            for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+                list.twin_in(&read.copies[*at], twin, *sub);
+            }
+        } else {
+            if !read.buf_holds.is_empty() {
+                for shadow in &read.buf_holds {
+                    list.hold_copy(shadow);
+                }
+            }
+            if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                list.defer_barriers(&read.kept, &read.buffers, &read.textures);
+                #[cfg(feature = "diagnostics")]
+                recorded(list, stats::SITE_TITLE);
+                if read.orders_indirect {
+                    list.note_orders_indirect();
+                }
+            }
         }
         // (The list holds the textures & buffers from here: `HostList::stated` / `hold_copy`.)
         read.textures.clear();

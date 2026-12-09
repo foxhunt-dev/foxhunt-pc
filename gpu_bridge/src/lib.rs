@@ -89,6 +89,71 @@ pub extern "C" fn ys_gpu_set_frame_thread_mask(affinity_mask: u64) {
     }
 }
 
+static PAD_DETECTOR: OnceLock<extern "C" fn() -> u32> = OnceLock::new();
+
+fn resolve_prompt_style() -> Option<foxhunt_game::prompts::Style> {
+    use foxhunt_game::prompts::Style;
+    let raw = std::env::var("YS_PROMPTS").unwrap_or_else(|_| "auto".to_owned());
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "xbox" | "off" | "0" | "none" => {
+            log_msg("[PROMPTS] Keeping native Xbox button prompts (YS_PROMPTS=xbox)");
+            None
+        }
+        "playstation" | "ps" | "ps5" | "dualsense" | "ds4" => {
+            log_msg("[PROMPTS] Using PlayStation DualSense button prompts (YS_PROMPTS=playstation)");
+            Some(Style::PlayStation)
+        }
+        "keyboard" | "kbm" | "pc" | "keys" => {
+            log_msg("[PROMPTS] Using PC Keyboard keycap prompts (YS_PROMPTS=keyboard)");
+            Some(Style::KeyCaps)
+        }
+        _ => {
+            let kind = PAD_DETECTOR.get().map_or(0, |f| f());
+            match kind {
+                2 => {
+                    log_msg("[PROMPTS] Auto-detected DualSense/DS4 -> PlayStation button prompts");
+                    Some(Style::PlayStation)
+                }
+                1 => {
+                    log_msg("[PROMPTS] Auto-detected XInput controller -> Xbox button prompts");
+                    None
+                }
+                _ => {
+                    log_msg("[PROMPTS] Auto-detected Keyboard & Mouse -> PC keycap prompts");
+                    Some(Style::KeyCaps)
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ys_gpu_install_prompt_hooks(
+    image_base: usize,
+    image_size: usize,
+    pad_detector: Option<extern "C" fn() -> u32>,
+) -> u32 {
+    if let Some(f) = pad_detector {
+        let _ = PAD_DETECTOR.set(f);
+    }
+    let raw = std::env::var("YS_PROMPTS").unwrap_or_else(|_| "auto".to_owned());
+    if matches!(raw.trim().to_ascii_lowercase().as_str(), "xbox" | "off" | "0" | "none") {
+        return 0;
+    }
+    // SAFETY: called during DLL_PROCESS_ATTACH before title UI threads start.
+    match unsafe {
+        foxhunt_game::prompts::hook::install_in_host_image(
+            image_base,
+            image_size,
+            foxhunt_game::KNOWN_BUILDS[0].key_prompts,
+            resolve_prompt_style,
+        )
+    } {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
+}
+
 fn on_host_gpu_failure(what: &str) -> ! {
     log_msg(&format!("[GPU-BRIDGE] FATAL host GPU failure: {what}"));
     std::process::exit(0x887A_0005u32 as i32);

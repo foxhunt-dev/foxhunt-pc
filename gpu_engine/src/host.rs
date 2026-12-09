@@ -2756,6 +2756,10 @@ pub(crate) struct HostList {
     used_read_lately: [std::sync::atomic::AtomicUsize; 64],
     /// True once any GPU command or barrier has been recorded onto `list`/`list7`.
     has_gpu_op: std::sync::atomic::AtomicBool,
+    /// Deferred adjacent `BarrierX` entries coalesced before the next GPU op/close.
+    pending_barriers: SingleOwner<crate::barriers::Pending>,
+    /// Fast relaxed check so `flush_barriers()` costs one load when empty.
+    has_pending_barriers: std::sync::atomic::AtomicBool,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: SingleOwner<Scratch>,
@@ -3404,15 +3408,10 @@ pub(crate) fn dred_on() -> bool {
     })
 }
 
-/// Hardware DRED page-fault + auto-breadcrumb collection (ON by default unless
-/// explicitly disabled with `FOXHUNT_D3D12_DRED=0`).
+/// Hardware DRED page-fault + auto-breadcrumb collection (opt-in via
+/// `FOXHUNT_D3D12_DRED=1` for crash diagnosis; off by default for max raw GPU FPS).
 pub(crate) fn dred_hw_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("FOXHUNT_D3D12_DRED")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"))
-    })
+    dred_on()
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -7424,6 +7423,8 @@ impl Host {
                 tex_first_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 used_read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 has_gpu_op: std::sync::atomic::AtomicBool::new(false),
+                pending_barriers: SingleOwner::default(),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 scratch: SingleOwner::default(),
                 named: SingleOwner::default(),
                 entries: SingleOwner::default(),
@@ -11121,7 +11122,8 @@ impl Host {
                 );
             }
             crate::cardzones::layers_before(0, queue);
-            self.behind_copies(queue);
+            // Present-copy (`execute_own`) only reads graphics-rendered back buffer textures,
+            // never copy-queue buffer/geometry uploads, so it skips `behind_copies`.
             let cmd = [Some(runs[0].cmd_list.clone())];
             let fence = match crate::submitzones::host(|| self.send_lists(&mut submitted, queue, &cmd)) {
                 Ok(fence) => fence,
@@ -12154,6 +12156,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.flush_barriers();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12272,6 +12275,8 @@ impl HostList {
                 used.store(0, Ordering::Relaxed);
             }
             self.has_gpu_op.store(false, Ordering::Relaxed);
+            unsafe { self.pending_barriers.get_mut().clear() };
+            self.has_pending_barriers.store(false, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -12324,7 +12329,30 @@ impl HostList {
     /// write after a read or another write, a read after a write, or the
     /// first ([`Named::last`]).
     #[inline]
+    pub(crate) fn flush_barriers(&self) {
+        if self.has_pending_barriers.swap(false, Ordering::Relaxed) {
+            unsafe { self.pending_barriers.get_mut().flush(&self.list7) };
+        }
+    }
+
+    pub(crate) fn defer_barriers(
+        &self,
+        kept: &[crate::barriers::Global],
+        buffers: &[crate::barriers::Buffer],
+        textures: &[crate::barriers::Texture],
+    ) {
+        self.has_gpu_op.store(true, Ordering::Relaxed);
+        let pending = unsafe { self.pending_barriers.get_mut() };
+        if pending.has_texture_conflict(textures) {
+            pending.flush(&self.list7);
+        }
+        pending.push(kept, buffers, textures);
+        self.has_pending_barriers.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub(crate) fn mark_gpu_op(&self) {
+        self.flush_barriers();
         self.has_gpu_op.store(true, Ordering::Relaxed);
     }
 
@@ -12500,6 +12528,7 @@ impl HostList {
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        self.flush_barriers();
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
@@ -12629,6 +12658,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        self.flush_barriers();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);

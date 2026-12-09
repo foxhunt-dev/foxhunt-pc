@@ -236,10 +236,37 @@ fn run_precompile(
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        // Skip media/audio/video/text files that never contain GFX10 shader containers.
+        // Skip media/audio/video/texture-pack/text files that never contain GFX10 shader containers.
         if matches!(
             ext.as_str(),
-            "bik" | "bk2" | "mp4" | "wav" | "ogg" | "txt" | "xml" | "json" | "ini" | "log" | "png" | "jpg" | "ico"
+            "ttpf"
+                | "awc"
+                | "bnk"
+                | "bik"
+                | "bk2"
+                | "mp4"
+                | "wav"
+                | "ogg"
+                | "txt"
+                | "xml"
+                | "json"
+                | "ini"
+                | "log"
+                | "png"
+                | "jpg"
+                | "ico"
+                | "pdb"
+        ) {
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            fname.as_str(),
+            "audio.rpf" | "movies.rpf" | "anim.rpf" | "navmeshes.rpf" | "levels.rpf" | "core_bvh4.rpf"
         ) {
             continue;
         }

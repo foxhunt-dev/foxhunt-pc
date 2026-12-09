@@ -138,6 +138,59 @@ impl GraphicsProfile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DlssPreset {
+    M,
+    K,
+    E,
+}
+
+impl DlssPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::M => "Preset M (Transformer v2 · Sharpest)",
+            Self::K => "Preset K (Transformer · Balanced)",
+            Self::E => "Preset E (CNN · Fastest Raw FPS)",
+        }
+    }
+
+    pub fn env_val(self) -> &'static str {
+        match self {
+            Self::M => "M",
+            Self::K => "K",
+            Self::E => "E",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PromptStyle {
+    Auto,
+    PlayStation,
+    Keyboard,
+    Xbox,
+}
+
+impl PromptStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (DualSense / KBM / Xbox)",
+            Self::PlayStation => "PlayStation (DualSense)",
+            Self::Keyboard => "PC Keyboard Keycaps",
+            Self::Xbox => "Xbox Icons",
+        }
+    }
+
+    pub fn env_val(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PlayStation => "playstation",
+            Self::Keyboard => "keyboard",
+            Self::Xbox => "xbox",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
@@ -149,7 +202,10 @@ pub struct LauncherConfig {
     pub console_mode: ConsoleMode,
     pub graphics_profile: GraphicsProfile,
     pub upscaler: UpscalerMode,
+    pub dlss_preset: DlssPreset,
     pub sharpness: f32,
+    pub prompt_style: PromptStyle,
+    pub mouse_sens: f32,
     pub fps_cap: u32,
     pub vram_cap_mb: u32,
     pub vsync: bool,
@@ -168,7 +224,10 @@ impl Default for LauncherConfig {
             console_mode: ConsoleMode::SeriesX,
             graphics_profile: GraphicsProfile::Ultra,
             upscaler: UpscalerMode::Quality,
+            dlss_preset: DlssPreset::K,
             sharpness: 0.20,
+            prompt_style: PromptStyle::Auto,
+            mouse_sens: 1.0,
             fps_cap: 120,
             vram_cap_mb: 20480,
             vsync: false,
@@ -191,6 +250,7 @@ impl LauncherConfig {
                 self.console_mode = ConsoleMode::SeriesX;
                 self.graphics_profile = GraphicsProfile::Ultra;
                 self.upscaler = UpscalerMode::Quality;
+                self.dlss_preset = DlssPreset::K;
                 self.sharpness = 0.20;
                 self.fps_cap = 120;
                 self.vram_cap_mb = 20480;
@@ -204,6 +264,7 @@ impl LauncherConfig {
                 self.console_mode = ConsoleMode::SeriesX;
                 self.graphics_profile = GraphicsProfile::Ultra;
                 self.upscaler = UpscalerMode::Quality;
+                self.dlss_preset = DlssPreset::M;
                 self.sharpness = 0.20;
                 self.fps_cap = 120;
                 self.vram_cap_mb = 0;
@@ -217,6 +278,7 @@ impl LauncherConfig {
                 self.console_mode = ConsoleMode::SeriesS;
                 self.graphics_profile = GraphicsProfile::High;
                 self.upscaler = UpscalerMode::Quality;
+                self.dlss_preset = DlssPreset::E;
                 self.sharpness = 0.20;
                 self.fps_cap = 120;
                 self.vram_cap_mb = 0;

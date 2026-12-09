@@ -1476,6 +1476,10 @@ static int32_t host_hook_import_cb(
     return ok ? 1 : 0;
 }
 
+extern "C" uint32_t ys_pad_detector_cb() {
+    return pc_platform_detected_pad_kind();
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
     if (reason == DLL_PROCESS_ATTACH) {
         // Auto-discover and bind native PC RAGE hooks ONLY when hosted by a `.recomp` PC binary
@@ -1510,11 +1514,23 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
             g_boot_disp = nullptr;
             g_boot_host = nullptr;
             RagePcHooks::instance().set_subrender_expanded(ys_gpu_subrender_expanded() != 0);
+            size_t host_img_size = 0u;
+            {
+                const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_host_base);
+                if (dos && dos->e_magic == IMAGE_DOS_SIGNATURE) {
+                    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_host_base + static_cast<uintptr_t>(dos->e_lfanew));
+                    if (nt && nt->Signature == IMAGE_NT_SIGNATURE) {
+                        host_img_size = nt->OptionalHeader.SizeOfImage;
+                    }
+                }
+            }
+            const uint32_t prompt_hooked = ys_gpu_install_prompt_hooks(
+                g_host_base, host_img_size, &ys_pad_detector_cb);
             const uint32_t n_rage_hooks = RagePcHooks::instance().install_all(*disp, g_host_base);
             YsGpuPerfStats gp{};
             ys_gpu_perf_stats(&gp);
-            boot_logf("[BOOT] Discovered %zu .recomp trampolines; installed %u GPU perf + %u RAGE hooks (%u total); DXR BVH=%u; %u LoadLibrary IAT hooks",
-                      disp->discovered_slot_count(), n_gpu_hooks, n_rage_hooks, n_gpu_hooks + n_rage_hooks, gp.bvh_hooked, ll_hooks);
+            boot_logf("[BOOT] Discovered %zu .recomp trampolines; installed %u GPU perf + %u RAGE hooks (%u total); DXR BVH=%u; Prompts=%u; %u LoadLibrary IAT hooks",
+                      disp->discovered_slot_count(), n_gpu_hooks, n_rage_hooks, n_gpu_hooks + n_rage_hooks, gp.bvh_hooked, prompt_hooked, ll_hooks);
             boot_logf("[BOOT] In-Game Teleport Benchmark Hotkeys: F9=Cycle Open-World Spots | F10=Warp to Map Waypoint | F11=Auto-Tour");
             g_hooks = std::move(disp);
         }
