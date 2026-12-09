@@ -2436,26 +2436,41 @@ fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // Load Microsoft's D3D12 Agility SDK (1.620.2) from `.\D3D12\` beside the
-        // executable via `ID3D12SDKConfiguration1::CreateDeviceFactory`. This works
-        // without PE data exports on `game_pc_native.exe` and gives us `ID3D12Device15`
-        // + `D3D12_OPTIONS22` (64-bit byte-offset SRVs that prevent inbox D3D12Core
-        // from removing the device when buffer views cross 4 GiB) as well as matching
-        // `d3d12SDKLayers.dll` for debug validation.
+        // executable. When `game_pc_native.exe` exports `D3D12SDKVersion` and
+        // `D3D12SDKPath` (emitted by `rage_pe_rewriter.cpp`), Windows' process-global
+        // `d3d12.dll` loader automatically activates Agility SDK 1.620.2 on standard
+        // `D3D12CreateDevice` — which gives us BOTH `ID3D12Device15` / `D3D12_OPTIONS22`
+        // AND full NVIDIA DLSS 4 (`_nvngx.dll`) compatibility!
+        // Fall back to `ID3D12DeviceFactory` ONLY if the host exe lacks the PE exports.
         let agility_off = std::env::var("FOXHUNT_AGILITY")
             .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+        let exe_exports_agility = {
+            let hmod = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
+            !hmod.is_null()
+                && windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    hmod,
+                    c"D3D12SDKVersion".as_ptr().cast(),
+                )
+                .is_some()
+        };
         let agility_present = !agility_off
             && std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")))
                 .is_some_and(|p| p.is_file());
-        let device_factory: Option<ID3D12DeviceFactory> = if agility_present {
+        let device_factory: Option<ID3D12DeviceFactory> = if exe_exports_agility && agility_present {
+            tracing::info!(
+                "host device: using process-global D3D12 Agility SDK 1.620.2 via PE exports (DLSS 4 + ID3D12Device15 compatible)"
+            );
+            None
+        } else if agility_present {
             let mut cfg1: Option<ID3D12SDKConfiguration1> = None;
             if D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut cfg1).is_ok()
                 && let Some(cfg1) = cfg1
             {
                 match cfg1.CreateDeviceFactory(620, windows::core::s!(".\\D3D12\\")) {
                     Ok(f) => {
-                        tracing::info!("host device: loaded D3D12 Agility SDK 1.620.2 via ID3D12DeviceFactory");
+                        tracing::info!("host device: loaded D3D12 Agility SDK 1.620.2 via ID3D12DeviceFactory fallback");
                         Some(f)
                     }
                     Err(e) => {

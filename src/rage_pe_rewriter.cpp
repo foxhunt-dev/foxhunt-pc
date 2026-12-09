@@ -1,9 +1,11 @@
 #include "yellowstone_recomp.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace rage::scarlett {
@@ -12,9 +14,13 @@ namespace {
 
 constexpr uint32_t kTrampolineStride = 32u;
 constexpr uint32_t kScnCntCode       = 0x00000020u;
+constexpr uint32_t kScnCntInitData   = 0x00000040u;
 constexpr uint32_t kScnMemExecute    = 0x20000000u;
 constexpr uint32_t kScnMemRead       = 0x40000000u;
 constexpr const char kNativePcRuntimeDll[] = "yellowstone_pc.dll";
+constexpr uint32_t kAgilitySdkVersion      = 620u;
+constexpr const char kAgilitySdkPath[]     = ".\\D3D12\\";
+constexpr const char kExportModuleName[]   = "game_pc_native.exe";
 
 struct PeSection {
     char     name[9];
@@ -50,8 +56,12 @@ struct ParsedPe {
     uint32_t size_of_image;
     uint32_t size_of_headers;
     uint32_t checksum_off; // file offset of OptionalHeader.CheckSum
+    uint32_t export_rva;
+    uint32_t export_size;
     uint32_t import_rva;
     uint32_t import_size;
+    uint32_t reloc_rva;
+    uint32_t reloc_size;
     uint64_t image_base;
     uint32_t section_table_off;
     std::vector<PeSection> sections;
@@ -84,8 +94,12 @@ bool parse_pe(const std::vector<uint8_t>& buf, ParsedPe& out) {
     out.size_of_image = read_le<uint32_t>(buf.data() + opt_off + 56);
     out.size_of_headers = read_le<uint32_t>(buf.data() + opt_off + 60);
     out.checksum_off = opt_off + 64u;
+    out.export_rva = (opt_size >= 120u) ? read_le<uint32_t>(buf.data() + opt_off + 112) : 0u;
+    out.export_size = (opt_size >= 120u) ? read_le<uint32_t>(buf.data() + opt_off + 116) : 0u;
     out.import_rva = (opt_size >= 128u) ? read_le<uint32_t>(buf.data() + opt_off + 120) : 0u;
     out.import_size = (opt_size >= 128u) ? read_le<uint32_t>(buf.data() + opt_off + 124) : 0u;
+    out.reloc_rva = (opt_size >= 160u) ? read_le<uint32_t>(buf.data() + opt_off + 152) : 0u;
+    out.reloc_size = (opt_size >= 160u) ? read_le<uint32_t>(buf.data() + opt_off + 156) : 0u;
     out.section_table_off = opt_off + opt_size;
     if (static_cast<uint64_t>(out.section_table_off) + static_cast<uint64_t>(num_sections) * 40u > buf.size()) {
         return false;
@@ -205,11 +219,55 @@ extern "C" bool yellowstone_rewrite_pe_offline(
         std::memcpy(buf.data() + off, p.new_bytes, p.len);
     }
 
-    // 3. Lay out the appended `.recomp` executable section:
+    // 3. Collect any existing named PE exports (e.g. `__XMemAllocationHooks__`)
+    //    so we preserve them alongside our D3D12 Agility SDK exports
+    //    (`D3D12SDKVersion = 620`, `D3D12SDKPath = ".\\D3D12\\"`).
+    struct ExportEntry {
+        std::string name;
+        uint32_t    rva;
+    };
+    std::vector<ExportEntry> exports;
+    if (pe.export_rva != 0 && pe.export_size >= 40u) {
+        uint64_t exp_off = 0;
+        if (rva_to_file_off(pe, pe.export_rva, 40u, exp_off)) {
+            const uint32_t nfuncs = read_le<uint32_t>(buf.data() + exp_off + 20u);
+            const uint32_t nnames = read_le<uint32_t>(buf.data() + exp_off + 24u);
+            const uint32_t af_rva = read_le<uint32_t>(buf.data() + exp_off + 28u);
+            const uint32_t an_rva = read_le<uint32_t>(buf.data() + exp_off + 32u);
+            const uint32_t ao_rva = read_le<uint32_t>(buf.data() + exp_off + 36u);
+            uint64_t af_off = 0, an_off = 0, ao_off = 0;
+            if (nnames > 0 && nnames <= 4096u
+                && rva_to_file_off(pe, af_rva, static_cast<size_t>(nfuncs) * 4u, af_off)
+                && rva_to_file_off(pe, an_rva, static_cast<size_t>(nnames) * 4u, an_off)
+                && rva_to_file_off(pe, ao_rva, static_cast<size_t>(nnames) * 2u, ao_off)) {
+                for (uint32_t i = 0; i < nnames; ++i) {
+                    const uint32_t nrva = read_le<uint32_t>(buf.data() + an_off + i * 4u);
+                    const uint16_t ord_idx = read_le<uint16_t>(buf.data() + ao_off + i * 2u);
+                    if (ord_idx >= nfuncs) continue;
+                    const uint32_t frva = read_le<uint32_t>(buf.data() + af_off + static_cast<size_t>(ord_idx) * 4u);
+                    uint64_t name_off = 0;
+                    if (!rva_to_file_off(pe, nrva, 1u, name_off)) continue;
+                    std::string nm;
+                    for (size_t k = 0; k < 256u && name_off + k < buf.size(); ++k) {
+                        const char ch = static_cast<char>(buf[name_off + k]);
+                        if (ch == '\0') break;
+                        nm.push_back(ch);
+                    }
+                    if (!nm.empty() && nm != "D3D12SDKVersion" && nm != "D3D12SDKPath") {
+                        exports.push_back({std::move(nm), frva});
+                    }
+                }
+            }
+        }
+    }
+
+    // 3a. Lay out the appended `.recomp` executable/data section:
     //    [0x00 .. 0x20)                  : YellowstoneRecompHeader (v2)
     //    [0x20 .. 0x20 + 89*32)          : 89 executable 32-byte x86-64 RAGE replacement trampolines
     //    [meta .. meta + 89*16)          : 89 YellowstoneTrampolineSlot descriptors
     //    [str  .. str  + sizeof(dll)]    : null-terminated "yellowstone_pc.dll" for unified PC import binding
+    //    [agility data]                  : D3D12SDKVersion (u32=620), D3D12SDKPath (const char* -> ".\\D3D12\\")
+    //    [export dir]                    : PE32+ IMAGE_EXPORT_DIRECTORY (sorted ASCII names)
     const uint32_t recomp_rva = align_up(pe.size_of_image, pe.section_align);
     const uint32_t tramp_rel_off = sizeof(YellowstoneRecompHeader);
     const uint32_t tramp_table_bytes = static_cast<uint32_t>(kKnownDetourCount) * kTrampolineStride;
@@ -218,7 +276,36 @@ extern "C" bool yellowstone_rewrite_pe_offline(
     const uint32_t dll_str_rel_off = meta_rel_off + meta_table_bytes;
     const uint32_t dll_str_bytes = static_cast<uint32_t>(sizeof(kNativePcRuntimeDll));
     const uint32_t dll_str_rva = recomp_rva + dll_str_rel_off;
-    const uint32_t virtual_size = dll_str_rel_off + dll_str_bytes;
+
+    const uint32_t sdk_ver_rel_off = align_up(dll_str_rel_off + dll_str_bytes, 8u);
+    const uint32_t sdk_path_ptr_rel_off = align_up(sdk_ver_rel_off + 4u, 8u);
+    const uint32_t sdk_path_str_rel_off = sdk_path_ptr_rel_off + 8u;
+    const uint32_t sdk_ver_rva = recomp_rva + sdk_ver_rel_off;
+    const uint32_t sdk_path_ptr_rva = recomp_rva + sdk_path_ptr_rel_off;
+    const uint32_t sdk_path_str_rva = recomp_rva + sdk_path_str_rel_off;
+
+    exports.push_back({"D3D12SDKVersion", sdk_ver_rva});
+    exports.push_back({"D3D12SDKPath", sdk_path_ptr_rva});
+    std::sort(exports.begin(), exports.end(), [](const ExportEntry& a, const ExportEntry& b) {
+        return a.name < b.name;
+    });
+
+    const uint32_t exp_dir_rel_off = align_up(sdk_path_str_rel_off + static_cast<uint32_t>(sizeof(kAgilitySdkPath)), 4u);
+    const uint32_t exp_count = static_cast<uint32_t>(exports.size());
+    const uint32_t exp_funcs_rel_off = exp_dir_rel_off + 40u;
+    const uint32_t exp_names_rel_off = exp_funcs_rel_off + exp_count * 4u;
+    const uint32_t exp_ords_rel_off = exp_names_rel_off + exp_count * 4u;
+    const uint32_t exp_mod_name_rel_off = exp_ords_rel_off + exp_count * 2u;
+    uint32_t exp_strings_cursor = exp_mod_name_rel_off + static_cast<uint32_t>(sizeof(kExportModuleName));
+    std::vector<uint32_t> exp_name_rel_offs;
+    exp_name_rel_offs.reserve(exports.size());
+    for (const auto& e : exports) {
+        exp_name_rel_offs.push_back(exp_strings_cursor);
+        exp_strings_cursor += static_cast<uint32_t>(e.name.size() + 1u);
+    }
+    const uint32_t exp_dir_rva = recomp_rva + exp_dir_rel_off;
+    const uint32_t exp_dir_size = exp_strings_cursor - exp_dir_rel_off;
+    const uint32_t virtual_size = exp_strings_cursor;
     const uint32_t raw_size = align_up(virtual_size, pe.file_align);
 
     // 3b. Rebind ALL legacy Xbox console DLL descriptors in IMAGE_DIRECTORY_ENTRY_IMPORT
@@ -269,6 +356,28 @@ extern "C" bool yellowstone_rewrite_pe_offline(
     hdr.rebound_descriptors = rebound_descriptors;
     std::memcpy(sec_data.data(), &hdr, sizeof(hdr));
     std::memcpy(sec_data.data() + dll_str_rel_off, kNativePcRuntimeDll, dll_str_bytes);
+
+    // Emit D3D12 Agility SDK data exports (`D3D12SDKVersion`, `D3D12SDKPath`)
+    // and PE32+ IMAGE_EXPORT_DIRECTORY (preserving `__XMemAllocationHooks__`).
+    write_le<uint32_t>(sec_data.data() + sdk_ver_rel_off, kAgilitySdkVersion);
+    write_le<uint64_t>(sec_data.data() + sdk_path_ptr_rel_off, pe.image_base + sdk_path_str_rva);
+    std::memcpy(sec_data.data() + sdk_path_str_rel_off, kAgilitySdkPath, sizeof(kAgilitySdkPath));
+
+    std::memset(sec_data.data() + exp_dir_rel_off, 0, 40u);
+    write_le<uint32_t>(sec_data.data() + exp_dir_rel_off + 12u, recomp_rva + exp_mod_name_rel_off); // Name
+    write_le<uint32_t>(sec_data.data() + exp_dir_rel_off + 16u, 1u);                                // Base ordinal
+    write_le<uint32_t>(sec_data.data() + exp_dir_rel_off + 20u, exp_count);                         // NumberOfFunctions
+    write_le<uint32_t>(sec_data.data() + exp_dir_rel_off + 24u, exp_count);                         // NumberOfNames
+    write_le<uint32_t>(sec_data.data() + exp_dir_rel_off + 28u, recomp_rva + exp_funcs_rel_off);    // AddressOfFunctions
+    write_le<uint32_t>(sec_data.data() + exp_dir_rel_off + 32u, recomp_rva + exp_names_rel_off);    // AddressOfNames
+    write_le<uint32_t>(sec_data.data() + exp_dir_rel_off + 36u, recomp_rva + exp_ords_rel_off);     // AddressOfNameOrdinals
+    std::memcpy(sec_data.data() + exp_mod_name_rel_off, kExportModuleName, sizeof(kExportModuleName));
+    for (uint32_t i = 0; i < exp_count; ++i) {
+        write_le<uint32_t>(sec_data.data() + exp_funcs_rel_off + i * 4u, exports[i].rva);
+        write_le<uint32_t>(sec_data.data() + exp_names_rel_off + i * 4u, recomp_rva + exp_name_rel_offs[i]);
+        write_le<uint16_t>(sec_data.data() + exp_ords_rel_off + i * 2u, static_cast<uint16_t>(i));
+        std::memcpy(sec_data.data() + exp_name_rel_offs[i], exports[i].name.c_str(), exports[i].name.size() + 1u);
+    }
 
     for (size_t i = 0; i < kKnownDetourCount; ++i) {
         const auto& d = kKnownDetours[i];
@@ -325,12 +434,47 @@ extern "C" bool yellowstone_rewrite_pe_offline(
     write_le<uint32_t>(sh + 12, recomp_rva);
     write_le<uint32_t>(sh + 16, raw_size);
     write_le<uint32_t>(sh + 20, recomp_raw_ptr);
-    write_le<uint32_t>(sh + 36, kScnCntCode | kScnMemExecute | kScnMemRead);
+    write_le<uint32_t>(sh + 36, kScnCntCode | kScnCntInitData | kScnMemExecute | kScnMemRead);
+
+    // Point IMAGE_DIRECTORY_ENTRY_EXPORT (dir 0) at `.recomp`'s export table.
+    const uint32_t opt_off = pe.pe_off + 24u;
+    if (pe.opt_size >= 120u) {
+        write_le<uint32_t>(buf.data() + opt_off + 112u, exp_dir_rva);
+        write_le<uint32_t>(buf.data() + opt_off + 116u, exp_dir_size);
+    }
+
+    // Append a 12-byte IMAGE_REL_BASED_DIR64 base relocation for `D3D12SDKPath`
+    // into `.reloc`'s trailing zero padding so ASLR relocates the string pointer.
+    if (pe.reloc_rva != 0 && pe.reloc_size > 0 && pe.opt_size >= 160u) {
+        for (size_t si = 0; si < pe.sections.size(); ++si) {
+            const auto& sec = pe.sections[si];
+            if (pe.reloc_rva >= sec.vaddr && pe.reloc_rva < sec.vaddr + std::max(sec.vsize, sec.raw_size)) {
+                const uint32_t reloc_end_in_sec = (pe.reloc_rva - sec.vaddr) + pe.reloc_size;
+                const uint32_t block_off_in_sec = align_up(reloc_end_in_sec, 4u);
+                const uint32_t new_reloc_end_in_sec = block_off_in_sec + 12u;
+                if (new_reloc_end_in_sec <= sec.raw_size
+                    && static_cast<uint64_t>(sec.raw_ptr) + new_reloc_end_in_sec <= buf.size()) {
+                    uint8_t* blk = buf.data() + sec.raw_ptr + block_off_in_sec;
+                    write_le<uint32_t>(blk + 0u, sdk_path_ptr_rva & ~0xFFFu);
+                    write_le<uint32_t>(blk + 4u, 12u);
+                    write_le<uint16_t>(blk + 8u, static_cast<uint16_t>((10u << 12) | (sdk_path_ptr_rva & 0xFFFu)));
+                    write_le<uint16_t>(blk + 10u, 0u);
+                    const uint32_t new_reloc_size = new_reloc_end_in_sec - (pe.reloc_rva - sec.vaddr);
+                    write_le<uint32_t>(buf.data() + opt_off + 156u, new_reloc_size);
+                    if (new_reloc_end_in_sec > sec.vsize) {
+                        uint8_t* reloc_sh = buf.data() + pe.section_table_off + si * 40u;
+                        write_le<uint32_t>(reloc_sh + 8u, new_reloc_end_in_sec);
+                    }
+                }
+                break;
+            }
+        }
+    }
 
     // Update NumberOfSections and SizeOfImage
     write_le<uint16_t>(buf.data() + pe.pe_off + 6u, static_cast<uint16_t>(pe.num_sections + 1u));
     const uint32_t new_size_of_image = align_up(recomp_rva + virtual_size, pe.section_align);
-    write_le<uint32_t>(buf.data() + pe.pe_off + 24u + 56u, new_size_of_image);
+    write_le<uint32_t>(buf.data() + opt_off + 56u, new_size_of_image);
 
     // Recompute PE32+ checksum
     const uint32_t csum = compute_pe_checksum(buf, pe.checksum_off);

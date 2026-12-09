@@ -64,6 +64,18 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 07 — `2026-12-09` · DLSS 4 Preset M + Agility SDK `1.620.2` PE Exports Fix, Native Desktop Launcher, Offline Shader Precompiler & RTX 3090 Portable Edition
+- **Root-caused & fixed blurry gameplay (DLSS 4 refusal `0xBAD00002` under `ID3D12DeviceFactory`):**
+  - When `host.rs` created an isolated `ID3D12DeviceFactory` device for Agility SDK `1.620.2`, NVIDIA `_nvngx.dll` refused init (`0xBAD00002`), causing silent fallback to RAGE's blurry console TAA2 upscaler with `sharpen=0.00`.
+  - Updated [rage_pe_rewriter.cpp](file:///D:/yellowstone/recomp/src/rage_pe_rewriter.cpp) to emit a sorted PE32+ Export Directory (`D3D12SDKPath = ".\\D3D12\\"`, `D3D12SDKVersion = 620`, preserving `__XMemAllocationHooks__`) + a 12-byte `IMAGE_REL_BASED_DIR64` `.reloc` entry for ASLR directly into `game_pc_native.exe`'s `.recomp` section.
+  - Updated [host.rs](file:///D:/yellowstone/recomp/gpu_engine/src/host.rs) to use standard process-global `D3D12CreateDevice` whenever the host PE exports `D3D12SDKVersion` -> verified **simultaneously active**: **`ID3D12Device15=true`**, **`D3D12_OPTIONS22=true`**, **`D3D12_OPTIONS16` (`gpu_upload_heap=true`)**, **`DLSS 4 Preset M` (`1712x960 -> 2560x1440`)**, and **linear HDR NIS Sharpening (`20%` default)**.
+- **Long-session stability hardening (`shadow.rs`, `host.rs`):**
+  - Restricted Change 7's `shadow::existing_exclusive` targeted `D3D12_BUFFER_BARRIER` lowering strictly to committed non-sparse `Shadow::owned` buffers (excluding multi-slot sparse `pieces` reserved buffers).
+  - Enabled lightweight hardware **DRED page-fault + auto-breadcrumb reporting** by default (`markers=false`, zero per-draw `SetMarker` overhead) so any future GPU fault logs exact faulting VA, allocation name, and command op.
+- **Shipped Native Windows Desktop Launcher (`YellowstoneLauncher.exe`), Offline Shader Precompiler & Portable AVX2 RTX 3090 Package:**
+  - Built single-`.exe` dark desktop GUI (`launcher/`, `eframe`/`egui` + `rfd`, zero browser/Python) featuring one-click **RTX 3090 (24 GB)**, **RTX 5090 / 4090**, **12–16 GB High-FPS**, and **Custom** presets, **DLAA (Native 100%) / Ultra Quality / Quality / Balanced / Performance**, **NIS Sharpness slider (`0–50%`)**, one-click read-only PE rewriter + support-DLL rebinder, and multi-threaded **Offline Shader Precompiler** (probing the user's real GPU for 100% runtime-exact shader cache keys).
+  - Removed all hardcoded developer paths from `pc_platform.cpp` and `gpu_bridge/src/lib.rs`, packaged portable AVX2 (`x86-64-v3`) `Yellowstone-PC-RTX3090.zip` (`51.5 MB`, zero game files), and published clean standalone private repo `foxhunt-dev/foxhunt-pc`.
+
 ### Entry 06 — `2026-12-09` · Wave 2 Optimizations: `89.7 FPS` Raw 1080p / `79.9 FPS` Raw 1440p Series X Ultra (`14.6 ms` / `15.9 ms` Worst Frame, Zero FG)
 - **Every change built with zero warnings, passed `1/1` CTest, and live-verified for 80s in Vice City gameplay (Frame Gen OFF):**
   1. **Change 5** (`host.rs` — lock-free `HostList::deferred`, `leases`, `open_uavs`, `indirect_args` via `SingleOwner<RefCell<...>>`): eliminated atomic SRWLOCK traffic across 59 recording/submission call sites; cut unprofiled CPU prep by `-0.2 ms` (`1.9 -> 1.7 ms`, 9k-draw city `2.3 -> 2.1 ms`).

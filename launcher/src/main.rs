@@ -268,6 +268,7 @@ impl YellowstoneApp {
             .env("YS_RESOLUTION", self.cfg.resolution_str())
             .env("YS_STORAGE_DIR", &storage_dir)
             .env("FOXHUNT_UPSCALER_SCALE", self.cfg.upscaler.env_scale())
+            .env("FOXHUNT_SHARPENING", format!("{:.2}", self.cfg.sharpness.clamp(0.0, 1.0)))
             .env("FOXHUNT_DISPLAY_MODE", self.cfg.display_mode.env_val())
             .env("FOXHUNT_HUD", if self.cfg.hud_enabled { "1" } else { "0" })
             .env("FOXHUNT_DLSS_FG", if self.cfg.frame_gen { "1" } else { "0" });
@@ -574,11 +575,12 @@ impl eframe::App for YellowstoneApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!(
-                                "Active: {} · {} · {} · {} · {} FPS Cap · Frame Gen OFF{}",
+                                "Active: {} · {} · {} · {} · Sharpness {:.0}% · {} FPS Cap · Frame Gen OFF{}",
                                 self.cfg.resolution_str(),
                                 self.cfg.display_mode.label(),
                                 self.cfg.graphics_profile.label(),
                                 self.cfg.upscaler.label(),
+                                self.cfg.sharpness * 100.0,
                                 self.cfg.fps_cap,
                                 if self.cfg.vram_cap_mb > 0 {
                                     format!(" · VRAM Cap {} GB", self.cfg.vram_cap_mb / 1024)
@@ -625,16 +627,17 @@ impl eframe::App for YellowstoneApp {
                                             }
                                         });
 
-                                    ui.label("Upscaler:");
+                                    ui.label("Upscaler (DLSS 4):");
                                     egui::ComboBox::from_id_salt("upscaler_combo")
                                         .selected_text(self.cfg.upscaler.label())
                                         .width(185.0)
                                         .show_ui(ui, |ui| {
                                             for mode in [
+                                                UpscalerMode::Dlaa,
+                                                UpscalerMode::UltraQuality,
                                                 UpscalerMode::Quality,
                                                 UpscalerMode::Balanced,
                                                 UpscalerMode::Performance,
-                                                UpscalerMode::Native,
                                             ] {
                                                 if ui
                                                     .selectable_value(&mut self.cfg.upscaler, mode, mode.label())
@@ -712,6 +715,27 @@ impl eframe::App for YellowstoneApp {
                                         });
                                     ui.end_row();
 
+                                    ui.label("Sharpness:");
+                                    let mut sharp_pct = (self.cfg.sharpness * 100.0).round() as i32;
+                                    if ui
+                                        .add(egui::Slider::new(&mut sharp_pct, 0..=50).suffix("%"))
+                                        .changed()
+                                    {
+                                        self.cfg.sharpness = (sharp_pct as f32) / 100.0;
+                                        changed = true;
+                                    }
+
+                                    ui.label("Options:");
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut self.cfg.hud_enabled, "Telemetry HUD").changed() {
+                                            let _ = self.cfg.save(&self.runtime_dir);
+                                        }
+                                        if ui.checkbox(&mut self.cfg.vsync, "VSync").changed() {
+                                            changed = true;
+                                        }
+                                    });
+                                    ui.end_row();
+
                                     ui.label("VRAM Cap:");
                                     let vram_label = if self.cfg.vram_cap_mb == 0 {
                                         "Auto (OS Budget)".to_owned()
@@ -734,16 +758,6 @@ impl eframe::App for YellowstoneApp {
                                                 }
                                             }
                                         });
-
-                                    ui.label("Options:");
-                                    ui.horizontal(|ui| {
-                                        if ui.checkbox(&mut self.cfg.hud_enabled, "Telemetry HUD").changed() {
-                                            let _ = self.cfg.save(&self.runtime_dir);
-                                        }
-                                        if ui.checkbox(&mut self.cfg.vsync, "VSync").changed() {
-                                            changed = true;
-                                        }
-                                    });
                                     ui.end_row();
                                 });
 

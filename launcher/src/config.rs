@@ -21,17 +21,19 @@ impl GpuPreset {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Rtx3090 => "1440p · Series X Ultra · DLSS Balanced · 20 GB VRAM Cap · Raw FPS",
-            Self::Rtx5090 => "1440p · Series X Ultra · DLSS Quality · Uncapped Raw FPS",
-            Self::HighFps => "1080p · Series S High-FPS · DLSS Balanced · Lean VRAM",
-            Self::Custom => "Customize resolution, upscaler, profile & limits below",
+            Self::Rtx3090 => "1440p · Series X Ultra · DLSS 4 Quality · 20% Sharpness · 20 GB VRAM Cap",
+            Self::Rtx5090 => "1440p · Series X Ultra · DLSS 4 Quality (or DLAA 100%) · 20% Sharpness",
+            Self::HighFps => "1080p · Series S High-FPS · DLSS 4 Quality · Lean VRAM",
+            Self::Custom => "Customize resolution, DLSS/DLAA, sharpness, profile & limits below",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpscalerMode {
-    Native,
+    #[serde(alias = "Native")]
+    Dlaa,
+    UltraQuality,
     Quality,
     Balanced,
     Performance,
@@ -40,7 +42,8 @@ pub enum UpscalerMode {
 impl UpscalerMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Native => "Native (100%)",
+            Self::Dlaa => "DLAA (Native 100%)",
+            Self::UltraQuality => "DLSS Ultra Quality (77%)",
             Self::Quality => "DLSS Quality (67%)",
             Self::Balanced => "DLSS Balanced (58%)",
             Self::Performance => "DLSS Performance (50%)",
@@ -49,7 +52,8 @@ impl UpscalerMode {
 
     pub fn env_scale(self) -> &'static str {
         match self {
-            Self::Native => "1.0",
+            Self::Dlaa => "1.0",
+            Self::UltraQuality => "0.77",
             Self::Quality => "0.67",
             Self::Balanced => "0.58",
             Self::Performance => "0.50",
@@ -145,6 +149,7 @@ pub struct LauncherConfig {
     pub console_mode: ConsoleMode,
     pub graphics_profile: GraphicsProfile,
     pub upscaler: UpscalerMode,
+    pub sharpness: f32,
     pub fps_cap: u32,
     pub vram_cap_mb: u32,
     pub vsync: bool,
@@ -162,7 +167,8 @@ impl Default for LauncherConfig {
             display_mode: DisplayMode::Borderless,
             console_mode: ConsoleMode::SeriesX,
             graphics_profile: GraphicsProfile::Ultra,
-            upscaler: UpscalerMode::Balanced,
+            upscaler: UpscalerMode::Quality,
+            sharpness: 0.20,
             fps_cap: 120,
             vram_cap_mb: 20480,
             vsync: false,
@@ -184,7 +190,8 @@ impl LauncherConfig {
                 self.display_mode = DisplayMode::Borderless;
                 self.console_mode = ConsoleMode::SeriesX;
                 self.graphics_profile = GraphicsProfile::Ultra;
-                self.upscaler = UpscalerMode::Balanced;
+                self.upscaler = UpscalerMode::Quality;
+                self.sharpness = 0.20;
                 self.fps_cap = 120;
                 self.vram_cap_mb = 20480;
                 self.vsync = false;
@@ -197,6 +204,7 @@ impl LauncherConfig {
                 self.console_mode = ConsoleMode::SeriesX;
                 self.graphics_profile = GraphicsProfile::Ultra;
                 self.upscaler = UpscalerMode::Quality;
+                self.sharpness = 0.20;
                 self.fps_cap = 120;
                 self.vram_cap_mb = 0;
                 self.vsync = false;
@@ -208,7 +216,8 @@ impl LauncherConfig {
                 self.display_mode = DisplayMode::Borderless;
                 self.console_mode = ConsoleMode::SeriesS;
                 self.graphics_profile = GraphicsProfile::High;
-                self.upscaler = UpscalerMode::Balanced;
+                self.upscaler = UpscalerMode::Quality;
+                self.sharpness = 0.20;
                 self.fps_cap = 120;
                 self.vram_cap_mb = 0;
                 self.vsync = false;

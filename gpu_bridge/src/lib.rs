@@ -250,13 +250,13 @@ pub extern "C" fn ys_gpu_bridge_init(
             })
             .unwrap_or(0.58);
         foxhunt_gpu::dlss::ask_scale(dlss_scale);
-        // Default sharpening to 0.0 (skips a full-resolution RGBA16F HDR copy + NIS compute pass
-        // every frame; overridable via FOXHUNT_SHARPENING=0.1..1.0).
+        // Default subtle NIS HDR sharpening (0.20) for crisp DLSS 4 / DLAA visuals;
+        // set FOXHUNT_SHARPENING=0.0 to disable or 0.1..1.0 to customize.
         let sharpen: f64 = std::env::var("FOXHUNT_SHARPENING")
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|s| (0.0..=1.0).contains(s))
-            .unwrap_or(0.0);
+            .unwrap_or(0.20);
         foxhunt_gpu::sharpen::ask(sharpen);
 
         // Default Reflex to Off for maximum raw throughput (eliminates ~2 ms/frame update-thread
