@@ -59,6 +59,11 @@ pub(crate) struct Shadow {
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
     data: *mut u8,
+    /// Persistent CPU write pointer into ReBAR `GPU_UPLOAD` VRAM for `Shadow::uploaded_copy`
+    /// (`bufobj` objects): eliminates staging-arena + `CopyBufferRegion` DMA copies per frame.
+    rebar_data: *mut u8,
+    /// Allocation size reserved in `MAPPED[0]` for `rebar_data` (0 when not ReBAR-backed).
+    rebar_size: u64,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
@@ -1533,6 +1538,9 @@ impl Drop for Shadow {
         if self.mapped {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
+        if self.rebar_size != 0 {
+            MAPPED[0].fetch_sub(self.rebar_size, Ordering::Relaxed);
+        }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
@@ -1919,6 +1927,8 @@ impl Shadow {
             buffer,
             host_shape: std::sync::OnceLock::new(),
             data,
+            rebar_data: std::ptr::null_mut(),
+            rebar_size: 0,
             gpu,
             start,
             len,
@@ -2162,11 +2172,23 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        // Prefer ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM for CPU-written buffer objects (<= 8 MiB)
+        // so updates write directly over PCIe BAR with zero staging arena, zero `OwnedSend`, and
+        // zero `CopyBufferRegion` DMA on the copy queue (true PC ReBAR UMA!).
+        const REBAR_UPLOAD_MAX: u64 = 8 << 20;
+        let (buffer, rebar_data, rebar_size) = if size <= REBAR_UPLOAD_MAX
+            && let Some((buf, ptr)) = window_mapped_for(size)
+        {
+            (buf, ptr, size)
+        } else {
+            (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut(), 0)
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.rebar_data = rebar_data;
+        shadow.rebar_size = rebar_size;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
@@ -3847,6 +3869,36 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if !shadow.rebar_data.is_null() {
+        // Direct ReBAR `GPU_UPLOAD` write into VRAM: bypasses `OWNED_SENDS` lock,
+        // upload staging arena, and `copy_queue` `CopyBufferRegion` DMA completely.
+        let len = shadow.len as usize;
+        // SAFETY: `rebar_data` is persistently mapped for `rebar_size >= shadow.len` bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(shadow.rebar_data, len) };
+        if let Some(object) = &shadow.uploaded {
+            let why_sent = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; len];
+                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                    beside.fill(0);
+                }
+                into.copy_from_slice(&beside);
+                crate::bufobj::sent(object, why_sent, &beside);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+                crate::bufobj::sent(object, why_sent, into);
+            }
+        }
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
