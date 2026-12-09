@@ -759,6 +759,7 @@ impl Module {
                 self.max_u32(bin_i32, args[1], depth - 1)
                     .min(self.max_u32(bin_i32, args[2], depth - 1))
             }
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.legacyF32ToF16" => 0xFFFF,
             _ => u32::MAX,
         }
     }
@@ -802,8 +803,96 @@ impl Module {
             {
                 self.is_pos_f32(sf, args[1], depth - 1) && self.is_pos_f32(sf, args[2], depth - 1)
             }
+            Op::Bin(Bin::Add, a, b)
+                if matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float) =>
+            {
+                (self.is_pos_f32(sf, *a, depth - 1) && self.is_nonneg_f32(sf, *b, depth - 1))
+                    || (self.is_pos_f32(sf, *b, depth - 1)
+                        && self.is_nonneg_f32(sf, *a, depth - 1))
+            }
+            Op::Call(f, args)
+                if Some(*f) == sf.tertiary_f32
+                    && args.len() == 4
+                    && self.int_k(args[0]) == Some((32, 46)) =>
+            {
+                // `FMad(a, b, c)`: strictly > 0 when `(a, b)` are non-negative finite & `c > 0`,
+                // OR when `a` is finite const `< 0`, `b` is Saturate (in `[0, 1]`), and `c > -a`
+                // (e.g., smoothstep `-2.0 * sat + 3.0` in `[1.0, 3.0]`).
+                let (a, b, c) = (args[1], args[2], args[3]);
+                let nonneg_prod_plus_pos = self.is_pos_f32(sf, c, depth - 1)
+                    && self.is_finite_f32(sf, a, depth - 1)
+                    && self.is_finite_f32(sf, b, depth - 1)
+                    && self.is_nonneg_f32(sf, a, depth - 1)
+                    && self.is_nonneg_f32(sf, b, depth - 1);
+                let sat_linear_pos = if let Some(kc) = self.f32_k(c)
+                    && kc.is_finite()
+                {
+                    let check = |k_val: V, sat_val: V| -> bool {
+                        if let Some(k) = self.f32_k(k_val)
+                            && k.is_finite()
+                            && self.is_unit_f32(sf, sat_val)
+                        {
+                            kc > 0.0 && (kc + k) > 0.0
+                        } else {
+                            false
+                        }
+                    };
+                    check(a, b) || check(b, a)
+                } else {
+                    false
+                };
+                nonneg_prod_plus_pos || sat_linear_pos
+            }
             Op::Select(_, a, b) => {
                 self.is_pos_f32(sf, *a, depth - 1) && self.is_pos_f32(sf, *b, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `v` is a `dx.op.unary.f32(Saturate, _)` (guaranteed finite in `[+0.0, 1.0]`).
+    fn is_unit_f32(&self, sf: &SimpFuncs, v: V) -> bool {
+        let V::Inst(idx) = v else { return false };
+        matches!(
+            &self.insts[idx as usize].op,
+            Op::Call(f, args)
+                if Some(*f) == sf.unary_f32
+                    && args.len() == 2
+                    && self.int_k(args[0]) == Some((32, 7))
+        )
+    }
+
+    /// Conservative check that `v` is finite and small (`|v| <= 1e6`), so one
+    /// add/sub/mul/mad of two bounded values cannot overflow `f32::MAX` (`3.4e38`).
+    fn is_bounded_f32(&self, sf: &SimpFuncs, v: V, depth: u32) -> bool {
+        if let Some(x) = self.f32_k(v) {
+            return x.is_finite() && x.abs() <= 1e6;
+        }
+        if self.is_unit_f32(sf, v) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else { return false };
+        match &self.insts[idx as usize].op {
+            Op::Call(f, args)
+                if Some(*f) == sf.unary_f32
+                    && args.len() == 2
+                    && self.int_k(args[0]) == Some((32, 6)) =>
+            {
+                self.is_bounded_f32(sf, args[1], depth - 1)
+            }
+            Op::Call(f, args)
+                if Some(*f) == sf.binary_f32
+                    && args.len() == 3
+                    && matches!(self.int_k(args[0]), Some((32, 35 | 36))) =>
+            {
+                self.is_bounded_f32(sf, args[1], depth - 1)
+                    && self.is_bounded_f32(sf, args[2], depth - 1)
+            }
+            Op::Select(_, a, b) => {
+                self.is_bounded_f32(sf, *a, depth - 1) && self.is_bounded_f32(sf, *b, depth - 1)
             }
             _ => false,
         }
@@ -937,6 +1026,28 @@ impl Module {
                 // FAbs of a finite value is finite.
                 self.is_finite_f32(sf, args[1], depth - 1)
             }
+            Op::Call(f, args)
+                if Some(*f) == sf.binary_f32
+                    && args.len() == 3
+                    && matches!(self.int_k(args[0]), Some((32, 35 | 36))) =>
+            {
+                self.is_finite_f32(sf, args[1], depth - 1)
+                    && self.is_finite_f32(sf, args[2], depth - 1)
+            }
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                if matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float) =>
+            {
+                self.is_bounded_f32(sf, *a, depth - 1) && self.is_bounded_f32(sf, *b, depth - 1)
+            }
+            Op::Call(f, args)
+                if Some(*f) == sf.tertiary_f32
+                    && args.len() == 4
+                    && self.int_k(args[0]) == Some((32, 46)) =>
+            {
+                self.is_bounded_f32(sf, args[1], depth - 1)
+                    && self.is_bounded_f32(sf, args[2], depth - 1)
+                    && self.is_bounded_f32(sf, args[3], depth - 1)
+            }
             Op::Select(_, a, b) => {
                 self.is_finite_f32(sf, *a, depth - 1) && self.is_finite_f32(sf, *b, depth - 1)
             }
@@ -976,6 +1087,39 @@ impl Module {
                 self.is_nonneg_f32(sf, args[1], depth - 1)
                     || self.is_nonneg_f32(sf, args[2], depth - 1)
             }
+            Op::Call(f, args)
+                if Some(*f) == sf.binary_f32
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 36)) =>
+            {
+                self.is_nonneg_f32(sf, args[1], depth - 1)
+                    && self.is_nonneg_f32(sf, args[2], depth - 1)
+            }
+            Op::Bin(Bin::Add, a, b)
+                if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+            {
+                self.is_nonneg_f32(sf, *a, depth - 1) && self.is_nonneg_f32(sf, *b, depth - 1)
+            }
+            Op::Bin(Bin::Mul, a, b)
+                if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+            {
+                self.is_nonneg_f32(sf, *a, depth - 1)
+                    && self.is_nonneg_f32(sf, *b, depth - 1)
+                    && self.is_finite_f32(sf, *a, depth - 1)
+                    && self.is_finite_f32(sf, *b, depth - 1)
+            }
+            Op::Call(f, args)
+                if Some(*f) == sf.tertiary_f32
+                    && args.len() == 4
+                    && self.int_k(args[0]) == Some((32, 46)) =>
+            {
+                self.is_pos_f32(sf, v, depth - 1)
+                    || (self.is_nonneg_f32(sf, args[1], depth - 1)
+                        && self.is_nonneg_f32(sf, args[2], depth - 1)
+                        && self.is_nonneg_f32(sf, args[3], depth - 1)
+                        && self.is_finite_f32(sf, args[1], depth - 1)
+                        && self.is_finite_f32(sf, args[2], depth - 1))
+            }
             Op::Select(_, a, b) => {
                 self.is_nonneg_f32(sf, *a, depth - 1) && self.is_nonneg_f32(sf, *b, depth - 1)
             }
@@ -1005,8 +1149,52 @@ impl Module {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
-                // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
-                // every `x` (a negative zero, a signalling NaN).
+                // Wave 8C: `FMad` fusion on f32 (`FAdd(FMul(x, y), z)` -> `dx.op.tertiary.f32(46, x, y, z)`).
+                if matches!(self.types[ty.0 as usize], TypeDef::Float) {
+                    if let Some(tf) = sf.tertiary_f32 {
+                        let fmul_of = |m: &Module, v: V| -> Option<(V, V)> {
+                            let V::Inst(mi) = v else { return None };
+                            if matches!(m.types[m.insts[mi as usize].ty.0 as usize], TypeDef::Float)
+                                && let Op::Bin(Bin::Mul, x, y) = m.insts[mi as usize].op
+                            {
+                                Some((x, y))
+                            } else {
+                                None
+                            }
+                        };
+                        match op {
+                            Bin::Add => {
+                                if let Some((x, y)) = fmul_of(self, a) {
+                                    let op_fmad = self.i32(46);
+                                    self.insts[i as usize].op = Op::Call(tf, vec![op_fmad, x, y, b]);
+                                    *changed = true;
+                                    return None;
+                                }
+                                if let Some((x, y)) = fmul_of(self, b) {
+                                    let op_fmad = self.i32(46);
+                                    self.insts[i as usize].op = Op::Call(tf, vec![op_fmad, x, y, a]);
+                                    *changed = true;
+                                    return None;
+                                }
+                            }
+                            Bin::Sub => {
+                                if let Some((x, y)) = fmul_of(self, a)
+                                    && let Some(kb) = self.f32_k(b)
+                                    && !kb.is_nan()
+                                {
+                                    let op_fmad = self.i32(46);
+                                    let neg_b = self.f32((-kb).to_bits());
+                                    self.insts[i as usize].op =
+                                        Op::Call(tf, vec![op_fmad, x, y, neg_b]);
+                                    *changed = true;
+                                    return None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return None;
+                }
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);
@@ -1162,24 +1350,38 @@ impl Module {
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
-                };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
-                } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
-                };
-                Some(self.bool(holds))
+                if let (V::Const(x), V::Const(y)) = (a, b)
+                    && let (Const::Float(x), Const::Float(y)) =
+                        (&self.consts[x as usize].1, &self.consts[y as usize].1)
+                {
+                    let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
+                    let unordered = x.is_nan() || y.is_nan();
+                    // Bits 0-2 of a predicate: equal, greater, less; bit 3:
+                    // or unordered.
+                    let holds = if unordered {
+                        p & 8 != 0
+                    } else {
+                        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    };
+                    return Some(self.bool(holds));
+                }
+                // Wave 8C: provably strictly non-zero finite/non-NaN f32 compared against ±0.0
+                // (kills dead `v_mul_legacy_f32` zero-checks on smoothstep/clamped/positive terms).
+                if matches!(p, pred::OEQ | pred::ONE | pred::UNE) {
+                    let other = if self.f32_k(b) == Some(0.0) {
+                        Some(a)
+                    } else if self.f32_k(a) == Some(0.0) {
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    if let Some(v) = other
+                        && (self.is_pos_f32(sf, v, 4) || self.is_neg_f32(sf, v, 4))
+                    {
+                        return Some(self.bool(p != pred::OEQ));
+                    }
+                }
+                None
             }
             Op::Cmp(p, a, b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
@@ -1222,6 +1424,27 @@ impl Module {
                     }
                     if self.int_k(a) == Some((32, 0)) && self.known_nonzero_u32(sf, b, 6) {
                         return Some(self.bool(p == pred::NE));
+                    }
+                    // Wave 8B: sign-bit test `icmp ne/eq (lshr i32 x, 31), 0/1` -> `icmp slt/sge x, 0`
+                    // (eliminates `lshr 31` on every bindless descriptor lookup).
+                    let lshr_cmp = if let (V::Inst(li), Some((32, k))) = (a, self.int_k(b)) {
+                        Some((li, k))
+                    } else if let (Some((32, k)), V::Inst(li)) = (self.int_k(a), b) {
+                        Some((li, k))
+                    } else {
+                        None
+                    };
+                    if let Some((li, k)) = lshr_cmp
+                        && (k == 0 || k == 1)
+                        && let Op::Bin(Bin::LShr, x, sh) = self.insts[li as usize].op
+                        && self.int_k(sh) == Some((32, 31))
+                    {
+                        let is_neg_test = (p == pred::NE && k == 0) || (p == pred::EQ && k == 1);
+                        let new_pred = if is_neg_test { pred::SLT } else { pred::SGE };
+                        let z = self.i32(0);
+                        self.insts[i as usize].op = Op::Cmp(new_pred, x, z);
+                        *changed = true;
+                        return None;
                     }
                     // Wave 7B: `icmp eq/ne (select c, k1, k2), k` -> `c` when k1/k2 distinguish `k`
                     // (collapses RDNA2 `s_cselect_b32` + `s_cmp_lg_u32` back to the boolean predicate).
@@ -4254,5 +4477,143 @@ mod tests {
         assert_eq!(fminmax_count, 0, "FMin(1.0, FMax(0.0, x)) must fuse completely into Saturate(x)");
         assert_eq!(sat_count, 1, "Saturate(FMin(1.0, FMax(0.0, x))) must collapse to 1 Saturate(x)");
         assert_eq!(xor_count, 0, "select(xor(c, true), x, y) must flip arms and drop xor");
+    }
+
+    #[test]
+    fn wave8_fmad_fusion_sign_bit_cmp_and_smoothstep_legacy_mul_elision() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_bind = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let cb_ret_f32 = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+
+        let bind_ty = m.func_ty(handle, vec![i32t, res_bind, i32t, i1t]);
+        let ann_ty = m.func_ty(handle, vec![i32t, handle, res_props]);
+        let cb_ty = m.func_ty(cb_ret_f32, vec![i32t, handle, i32t]);
+        let un_f32_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let ter_f32_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let f32_to_f16_ty = m.func_ty(i32t, vec![i32t, f32t]);
+        let store_ty = m.func_ty(
+            void,
+            vec![i32t, handle, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t],
+        );
+
+        let f_bind = m.function("dx.op.createHandleFromBinding", bind_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let f_cb = m.function("dx.op.cbufferLoadLegacy.f32", cb_ty, Some(Attr::ReadOnly), false);
+        let f_un = m.function("dx.op.unary.f32", un_f32_ty, Some(Attr::ReadNone), false);
+        let f_ter = m.function("dx.op.tertiary.f32", ter_f32_ty, Some(Attr::ReadNone), false);
+        let f_f16 = m.function("dx.op.legacyF32ToF16", f32_to_f16_ty, Some(Attr::ReadNone), false);
+        let f_store = m.function("dx.op.rawBufferStore.f32", store_ty, None, false);
+
+        let b0 = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let c13 = m.i32(13);
+        let c16 = m.i32(16);
+        let c31 = m.i32(31);
+        let c_ffff = m.i32(0xFFFF);
+        let f0 = m.f32(0.0f32.to_bits());
+        let f_m2 = m.f32((-2.0f32).to_bits());
+        let f_3 = m.f32(3.0f32.to_bits());
+        let b_false = m.bool(false);
+        let undef = m.undef(i32t);
+        let mask15 = m.i8(15);
+
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let op_sat = m.i32(7);
+        let op_f16 = m.i32(130);
+        let op_store = m.i32(140);
+        let cls_cbv = m.i8(2);
+        let cls_uav = m.i8(1);
+        let c_space = m.i32(ROOT_CBV_SPACE);
+
+        let bind_cb = m.aggregate(res_bind, &[c0, c0, c0, cls_cbv]);
+        let bind_uav = m.aggregate(res_bind, &[c1, c1, c_space, cls_uav]);
+        let props_cb = m.aggregate(res_props, &[c13, c16]);
+        let props_buf = m.aggregate(res_props, &[c11, c0]);
+
+        let h_cb_r = m.call(b0, f_bind, vec![op_bind, bind_cb, c0, b_false]);
+        let h_cb = m.call(b0, f_ann, vec![op_ann, h_cb_r, props_cb]);
+        let cb = m.call(b0, f_cb, vec![op_cb, h_cb, c0]);
+        let x = m.extract(b0, cb, 0);
+        let y = m.extract(b0, cb, 1);
+
+        let h_uav_r = m.call(b0, f_bind, vec![op_bind, bind_uav, c1, b_false]);
+        let h_uav = m.call(b0, f_ann, vec![op_ann, h_uav_r, props_buf]);
+
+        // Wave 8C: smoothstep `-2.0 * sat(x) + 3.0` fuses to FMad AND kills v_mul_legacy_f32 guard!
+        let s = m.call(b0, f_un, vec![op_sat, x]);
+        let s2 = m.bin(b0, Bin::Mul, s, s);
+        let m2s = m.bin(b0, Bin::Mul, f_m2, s);
+        let poly = m.bin(b0, Bin::Add, m2s, f_3); // fuses -> FMad(-2.0, s, 3.0) in [1.0, 3.0]
+        let prod = m.bin(b0, Bin::Mul, s2, poly);
+        let z1 = m.cmp(b0, pred::OEQ, s2, f0);
+        let z2 = m.cmp(b0, pred::OEQ, poly, f0); // folds -> false!
+        let z = m.bin(b0, Bin::Or, z1, z2);
+        let smooth = m.select(b0, z, f0, prod); // elided -> prod!
+
+        // Wave 8A: legacyF32ToF16 + redundant `& 0xFFFF` drops `& 0xFFFF`!
+        let h16 = m.call(b0, f_f16, vec![op_f16, smooth]);
+        let h16_m = m.bin(b0, Bin::And, h16, c_ffff);
+        let h16_f = m.cast(b0, Cast::Bitcast, h16_m, f32t);
+
+        // Wave 8B: `icmp ne (lshr y_bits, 31), 0` -> `icmp slt y_bits, 0` (drops `lshr`)!
+        let yb = m.cast(b0, Cast::Bitcast, y, i32t);
+        let sh = m.bin(b0, Bin::LShr, yb, c31);
+        let neg = m.cmp(b0, pred::NE, sh, c0);
+        let chosen = m.select(b0, neg, smooth, h16_f);
+
+        // Keep `f_ter` declared in module so FMad fusion can emit it.
+        let _keep = f_ter;
+        m.call(b0, f_store, vec![op_store, h_uav, c0, undef, chosen, chosen, chosen, chosen, mask15, c4]);
+        m.terminate(b0, Term::Ret);
+
+        m.optimise(ALL);
+
+        let fmad_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(
+                    &m.insts[i as usize].op,
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.tertiary.f32" && m.int_k(args[0]) == Some((32, 46))
+                )
+            })
+            .count();
+        let lshr_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::LShr, _, _)))
+            .count();
+        let and_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::And, _, _)))
+            .count();
+        let sel_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(fmad_count, 1, "FAdd(FMul(-2.0, s), 3.0) must fuse into FMad");
+        assert_eq!(lshr_count, 0, "icmp ne (lshr x, 31), 0 must collapse to icmp slt x, 0");
+        assert_eq!(and_count, 0, "legacyF32ToF16 & 0xFFFF must be elided via max_u32");
+        assert_eq!(sel_count, 1, "smoothstep legacy_mul select must be elided (leaving only sign select)");
     }
 }

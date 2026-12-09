@@ -4912,12 +4912,16 @@ impl<'a> Lower<'a> {
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// the bits: for `rtz == true` (`v_cvt_pkrtz_f16_f32` and `mode16 == Some(3)`), uses
+    /// the single-cycle hardware DXIL op `dx.op.legacyF32ToF16` (opcode 130, RTZ on NVIDIA,
+    /// AMD, and WARP), replacing 26 software ALU/select instructions. For `rtz == false`
+    /// (round-to-nearest-even), keeps the bit-exact software RNE sequence.
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if rtz {
+            let i32t = self.s.t.i32;
+            return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));

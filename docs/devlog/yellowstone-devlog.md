@@ -66,6 +66,26 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 16 — `2026-12-09` · Live GPU Pass Profile & DXIL Wave 8A/8B/8C (Hardware `legacyF32ToF16` RTZ + `lshr 31 -> slt` + `FMad` Fusion: `68.4–69.5 FPS` Full Series X Ultra `1440p`, `+10%` Raw FPS)
+- **Live GPU Pass & Per-Shader Millisecond Profile (`FOXHUNT_CARD_TIMES=1`, 295 Vice City frames):**
+  - Identified the actual hottest shaders on RTX 5090: `#1` `pixel 456f02b52910aabc` (`PS_CompositeIndirectDrawBlend`, `0.616 ms`), `#2` `pixel 2af15279e972b948` (`PS_VehicleLiveryOffOnlyDeferred_NoDeform`, `0.576 ms`, `17,355` IR lines), `#5` `mesh 9b330a4c15bc3e97` (`0.230 ms`), and `#6` `pixel b0e293b1b8fa5a77` (`PS_DeferredTextured`, `0.229 ms`).
+  - Discovered that `lower.rs::f16_bits(f, true)` was emitting **26 software ALU/select instructions** per round-toward-zero `f32 -> f16` conversion (`v_cvt_pkrtz_f16_f32`), repeated 30+ times inside `#2` alone (`~750` wasted IR instructions), while bindless descriptor fetches emitted `lshr i32 %x, 31` + `icmp ne 0` and smoothstep polynomials missed `FMad` fusion and `v_mul_legacy_f32` guard elision.
+- **DXIL Wave 8A/8B/8C (`crates/foxhunt-shader/src/emit/lower.rs`, `opt.rs`):**
+  - **Wave 8A (Hardware `dx.op.legacyF32ToF16` for RTZ `f32 -> f16`):** replaced the 26-instruction software RTZ emulation in `f16_bits(f, true)` with single-cycle hardware `dx.op.legacyF32ToF16` (opcode 130, native RTZ on NVIDIA RTX, AMD RDNA, and WARP) + added `max_u32 = 0xFFFF` in `opt.rs` to automatically elide trailing `& 0xFFFF` masks.
+  - **Wave 8B (Sign-Bit `lshr 31` Collapse):** folds `icmp ne/eq (lshr i32 x, 31), 0/1` → `icmp slt/sge x, 0`, deleting `lshr` instructions across every bindless descriptor lookup.
+  - **Wave 8C (`FMad` Fusion + Smoothstep/Bounded `v_mul_legacy_f32` Elision):** fuses `FAdd`/`FSub` + `FMul` → `dx.op.tertiary.f32(FMad)` (`46`), propagates `is_finite_f32`/`is_nonneg_f32`/`is_pos_f32` through bounded/smoothstep expressions, and folds `fcmp oeq/une/one x, 0.0` on provably non-zero floats.
+  - **Verified DXIL Reductions (`dxc -dumpbin rc=0` on BOTH NVIDIA `wave32` AND AMD `wave64`):**
+    - `2af15279e972b948` (`#2` shader): **`17,355 -> 16,449` IR lines (`-906` lines, `-4,980 B`, `-198` selects, `-197` `lshr`s, `31` hardware `legacyF32ToF16`, `+8` fused `FMad`)**
+    - `b0e293b1b8fa5a77` (`#6` shader): **`3,004 -> 2,802` IR lines (`-202` lines / `-6.7%`, `-42` selects, `8` hardware `legacyF32ToF16`)**
+    - `9b330a4c15bc3e97` (`#5` shader): **`8,008 -> 7,972` IR lines (`-36` lines, `-24` `lshr`s)**
+    - `456f02b52910aabc` (`#1` shader): **`998 -> 988` IR lines (`+4` fused `FMad`, `-4` `lshr`s)**
+  - Passed **`56/56`** `foxhunt-shader` unit & live D3D12 GPU tests, **`1/1`** CTest, and precompiled all **`25,753`** retail shaders (`36/36` archives).
+- **Live Vice City Verification (Full Unmodified Series X Ultra, `2560x1440`, DLSS 4 Preset M Balanced + 20% NIS, Frame Gen OFF):**
+  - Across `1,030` consecutive settled frames (`5,442–5,483 draws/frame`, `0` errors, `0` dropped draws, `0` pending PSOs):
+    - **`68.4 FPS` average** (**`69.2–69.5 FPS`** peak window, **`14.5–14.8 ms/frame`**, shortest **`7.4 ms` / `135 FPS`**)
+    - **Median `14.6–14.7 ms`**, **99th `18.9–19.4 ms`**, **`2.0–2.2 ms` CPU prep**, **`0.0 ms` copies** — a **`+6.0 to +6.5 FPS` (`+10%`) raw FPS jump** over Wave 7 on the exact same scene!
+  - Refreshed portable AVX2 `Yellowstone-PC-Portable.zip` & `Yellowstone-PC-RTX3090.zip` (`ZERO_GAME_FILES_AUDIT=PASS`).
+
 ### Entry 15 — `2026-12-09` · DXIL Wave 7A/7B (`Saturate` Fusion + `Select` Flip), No-Op Texture Barrier Elision, Tab 2 One-Click RAGE Presets & AMD Wave64 Audit
 - **DXIL Shader Optimizer Wave 7A/7B (`crates/foxhunt-shader/src/emit/bitcode/opt.rs`):**
   - **Wave 7A (`Saturate` Fusion & `FMin`/`FMax` Folding):** folds `FMin(1.0, FMax(0.0, x))` → native `dx.op.unary.f32(Saturate, x)` (100% bit-exact for all 32-bit floats including `NaN` and `-0.0`), `FMax(0.0, FMin(1.0, x))` → `Saturate(x)` when finite, `Saturate(Saturate(x))` / `FMax(0.0, Saturate)` / `FMin(1.0, Saturate)` collapse, plus constant & self `FMin`/`FMax` folding.
