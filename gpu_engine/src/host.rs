@@ -8498,8 +8498,14 @@ impl Host {
     /// Called under the submission lock, as [`Host::copy_send`] is; taken
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
-    fn behind_copies(&self, queue: usize) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+    /// Signals `copy_fence` on `copy_queue` immediately for any copy-queue
+    /// work sent since the last signal, letting the copy engine complete and
+    /// signal the fence concurrently with CPU submission prep (`sparse::send`,
+    /// `card_before`, `Touch::of`, queue ordering) so `behind_copies` hits its
+    /// zero-stall `GetCompletedValue() >= value` fast path.
+    #[inline]
+    fn signal_copies_if_needed(&self) {
+        if COPIES_UNSIGNALLED.swap(false, Ordering::AcqRel) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
@@ -8508,6 +8514,10 @@ impl Host {
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn behind_copies(&self, queue: usize) {
+        self.signal_copies_if_needed();
         let value = self.copy_sent.load(Ordering::Acquire);
         if value <= self.copy_waited[queue].load(Ordering::Relaxed) {
             return;
@@ -11608,6 +11618,10 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // Signal `copy_fence` immediately after copy-queue uploads so the copy
+        // engine runs and signals in parallel with `sparse::send`, `card_before`,
+        // `Touch::of`, and queue ordering instead of forcing a cross-queue GPU wait.
+        self.signal_copies_if_needed();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -11652,8 +11666,11 @@ impl Host {
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
                 // Behind every copy the copy queue was sent so far, whichever
-                // thread queued it: the lists may read what any of them
-                // copies.
+                // thread queued it: required both for shader reads and because
+                // `keep_copy(this_submission, ...)` retires copy allocators on
+                // this submission's fence. Because `signal_copies_if_needed()`
+                // already signalled `copy_fence` ahead of prep, completed copies
+                // hit `GetCompletedValue() >= value` with zero GPU queue wait.
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });

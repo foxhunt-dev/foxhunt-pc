@@ -66,6 +66,21 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 14 — `2026-12-09` · DXIL Wave 5D/6A/6B Shader Optimizer + Early Copy-Fence Signalling (`66.3 FPS` Average / `59.2 FPS` 1% Low Full Series X Ultra `1440p`, Zero FG)
+- **DXIL Shader Optimizer Wave 5D & Wave 6A/6B (`crates/foxhunt-shader/src/emit/bitcode/opt.rs`):**
+  - **Wave 5D (Leading-Lane `rawBufferLoad` Trimming in `narrow_raw_loads`):** trims dead *leading* lanes (`lowest = 1..3`) on 32-bit `rawBufferLoad.{f32,i32}` by advancing the StructuredBuffer `elementOffset` or ByteAddressBuffer `byte_offset` (`+4/+8/+12`, mathematically guarded against wrap by `max_u32 <= u32::MAX - 16` + alignment clamp) and rewriting `extractvalue` lanes downward, cutting wasted 16-byte vector traffic and VGPR pressure.
+  - **Wave 6A (Bit-Exact Algebraic & Sign/Abs Folds in `simplify`):** folds `Sub(a,a)`/`Xor(a,a) -> 0`, associative constant chains (`Add`/`And`/`Or`/`Xor`, nested `Shl`/`LShr`), double-XOR sign-bit cancellation (`(x^y)^y -> x`), bounded-bitmask `And` elision, `bitcast_f32(bitcast_i32(f) & 0x7FFF_FFFF) -> FAbs(f)` (or `f` directly when already non-negative), and redundant `FAbs(FAbs(f))`.
+  - **Wave 6B (Atomic-Free SRV Write-Free Loop LICM):** unlocks loop-invariant hoisting of proven read-only SRV (`annotateHandle` `IsUAV == 0`) buffer & explicit-LOD texture reads inside any natural loop with zero `Effect::Writes` in atomic-free shaders — hoisting raymarch/lighting/volumetric SRV reads out of compute loops even when the shader writes its final result to a UAV after the loop (while preserving cross-threadgroup UAV spin-wait safety).
+  - Verified **`54/54`** `foxhunt-shader` unit & live D3D12 GPU tests (including dedicated Wave 5D/6A/6B coverage), **`dxc -dumpbin` (`rc=0`)** on top retail shaders (`776d835da5ffa646`: `8,320 -> 8,309` IR lines, `63,948 -> 63,892` bytes, `57` native `FAbs` ops), **`1/1`** CTest, and full offline precompilation of all **`25,753`** retail shaders (`36/36` archives in `131.3s`).
+- **Early Copy-Fence Signalling (`gpu_engine/src/host.rs`):**
+  - Added `Host::signal_copies_if_needed()` immediately after `small_and_heap_send` (ahead of `sparse::send`, `card_before`, `Touch::of`, and queue ordering) so the GPU copy engine executes and signals `copy_fence` concurrently with CPU submission prep — letting `Host::behind_copies(queue)` hit its 5-ns `GetCompletedValue() >= value` fast path without forcing a cross-queue `ID3D12CommandQueue::Wait` stall (while keeping `keep_copy` allocator retirement strictly fence-ordered).
+- **Live Vice City Verification (Full Unmodified Series X Ultra, `2560x1440`, DLSS 4 Preset M Balanced + 20% NIS, Frame Gen OFF):**
+  - Across `1,332` consecutive settled 3D frames (`5,558–5,589 draws/frame`, `0` errors, `0` dropped draws, `0` pending PSOs):
+    - **`66.3 FPS` average** (**`66.6 FPS`** peak window, **`15.0–15.2 ms/frame`**)
+    - **Median `15.0–15.1 ms`**, **95th `16.4 ms`**, **99th `16.9–17.2 ms` (`58.1–59.2 FPS` 1% lows!)**, **`0.6–0.7 ms` median frame-to-frame variance**
+    - **`2.6 ms` CPU prep**, **`0.0–0.1 ms` copy time**, **`0.2–0.5 ms` GPU wait** — running full untouched Series X Ultra faster than previously tuned engine settings!
+  - Refreshed portable AVX2 `Yellowstone-PC-Portable.zip` & `Yellowstone-PC-RTX3090.zip` (`ZERO_GAME_FILES_AUDIT=PASS`).
+
 ### Entry 13 — `2026-12-09` · Native RAGE `SettingsManager` (`0x6F8`) 2-Tab Live Hook, `MergedBarriers` → `prelude` Folding & DXIL Wave 5A/5B/5C (`62.7–66.2 FPS` Raw 1440p, `0.6 ms` Jitter)
 - **Native RAGE `SettingsManager` (`0x6F8`-Byte Settings Block) Hook Chained into `RagePcHooks` (`gpu_bridge/src/rage_settings.rs`, `rage_pc_hooks.cpp`, `pause_menu.rs`, `pc_platform.cpp`, `launcher/src/config.rs`):**
   - Chained `ys_gpu_rage_settings_on_apply` and `ys_gpu_rage_settings_on_needs_update` cleanly inside `RagePcHooks::hook_settings_apply` (`0x01D70C40`) and `hook_settings_needs_update` (`0x004F6C90`), capturing all 89 RAGE `0x6F8` title defaults on first apply and committing live/`When::Reset` overrides directly through RAGE's own `frame_settings_mgr_set` vtable slot (`+0x40`) with zero detour-slot collision and zero process restart.

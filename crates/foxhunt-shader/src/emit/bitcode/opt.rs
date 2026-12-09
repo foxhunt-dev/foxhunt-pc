@@ -966,6 +966,16 @@ impl Module {
                 // FAbs (6), Saturate (7), Exp (21) never produce -0.0.
                 matches!(self.int_k(args[0]), Some((32, 6 | 7 | 21)))
             }
+            Op::Call(f, args)
+                if Some(*f) == sf.binary_f32
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 35)) =>
+            {
+                // FMax(a, b): if either operand is provably non-negative (and not NaN),
+                // D3D12 FMax never returns negative or -0.0.
+                self.is_nonneg_f32(sf, args[1], depth - 1)
+                    || self.is_nonneg_f32(sf, args[2], depth - 1)
+            }
             Op::Select(_, a, b) => {
                 self.is_nonneg_f32(sf, *a, depth - 1) && self.is_nonneg_f32(sf, *b, depth - 1)
             }
@@ -1020,7 +1030,7 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
-                match (op, ka, kb) {
+                if let Some(res) = match (op, ka, kb) {
                     (
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
                         _,
@@ -1036,8 +1046,118 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
                     _ => None,
+                } {
+                    return Some(res);
                 }
+
+                // Wave 6A: bit-exact integer/bitwise algebraic simplifications & constant reassociation.
+                // 1) Redundant low-bit mask when unsigned upper bound already fits in `(2^k - 1)`:
+                if op == Bin::And && bits == 32 {
+                    if let Some(m) = kb
+                        && m < all
+                        && (m + 1).is_power_of_two()
+                        && self.max_u32(sf.binary_i32, a, 6) <= m as u32
+                    {
+                        return Some(a);
+                    }
+                    if let Some(m) = ka
+                        && m < all
+                        && (m + 1).is_power_of_two()
+                        && self.max_u32(sf.binary_i32, b, 6) <= m as u32
+                    {
+                        return Some(b);
+                    }
+                }
+                // 2) Double XOR cancellation: `(x ^ y) ^ y == x` (kills double sign-bit flips).
+                if op == Bin::Xor {
+                    if let V::Inst(ia) = a
+                        && let Op::Bin(Bin::Xor, x, y) = self.insts[ia as usize].op
+                    {
+                        if y == b {
+                            return Some(x);
+                        }
+                        if x == b {
+                            return Some(y);
+                        }
+                    }
+                    if let V::Inst(ib) = b
+                        && let Op::Bin(Bin::Xor, x, y) = self.insts[ib as usize].op
+                    {
+                        if y == a {
+                            return Some(x);
+                        }
+                        if x == a {
+                            return Some(y);
+                        }
+                    }
+                }
+                // 3) Associative constant folding: `op(op(x, k1), k2) -> op(x, k1 op k2)`
+                //    for Add, And, Or, Xor (in either operand order).
+                if matches!(op, Bin::Add | Bin::And | Bin::Or | Bin::Xor) {
+                    let (inner_v, k_outer) = match (ka, kb) {
+                        (None, Some(k2)) => (Some(a), k2),
+                        (Some(k1), None) => (Some(b), k1),
+                        _ => (None, 0),
+                    };
+                    if let Some(V::Inst(ii)) = inner_v
+                        && let Op::Bin(op2, x, y) = self.insts[ii as usize].op
+                        && op2 == op
+                    {
+                        let inner_pair = if let Some((_, k1)) = self.int_k(y) {
+                            Some((x, k1))
+                        } else if let Some((_, k1)) = self.int_k(x) {
+                            Some((y, k1))
+                        } else {
+                            None
+                        };
+                        if let Some((base, k1)) = inner_pair {
+                            let combined = match op {
+                                Bin::Add => k1.wrapping_add(k_outer) & all,
+                                Bin::And => (k1 & k_outer) & all,
+                                Bin::Or => (k1 | k_outer) & all,
+                                Bin::Xor => (k1 ^ k_outer) & all,
+                                _ => unreachable!(),
+                            };
+                            match op {
+                                Bin::Add | Bin::Or | Bin::Xor if combined == 0 => {
+                                    return Some(base);
+                                }
+                                Bin::And if combined == 0 => {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                                Bin::And if combined == all => {
+                                    return Some(base);
+                                }
+                                Bin::Or if combined == all => {
+                                    return Some(self.k(ty, bits, all));
+                                }
+                                _ => {
+                                    let ck = self.k(ty, bits, combined);
+                                    self.insts[i as usize].op = Op::Bin(op, base, ck);
+                                    *changed = true;
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+                // 4) Nested shifts: `(x << k1) << k2 -> x << (k1 + k2)` and `(x >> k1) >> k2 -> x >> (k1 + k2)`.
+                if matches!(op, Bin::Shl | Bin::LShr)
+                    && let Some(k2) = kb
+                    && let V::Inst(ia) = a
+                    && let Op::Bin(op2, x, y) = self.insts[ia as usize].op
+                    && op2 == op
+                    && let Some((_, k1)) = self.int_k(y)
+                    && k1.saturating_add(k2) < u64::from(bits)
+                {
+                    let ck = self.k(ty, bits, k1 + k2);
+                    self.insts[i as usize].op = Op::Bin(op, x, ck);
+                    *changed = true;
+                    return None;
+                }
+                None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
@@ -1195,6 +1315,35 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Wave 6A: `bitcast_f32(bitcast_i32(f) & 0x7FFF_FFFF)` ->
+                        // `f` if provably non-negative, else native `dx.op.unary.f32(FAbs, f)`.
+                        if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                            && self.int_bits(from) == Some(32)
+                            && let V::Inst(ai) = x
+                            && let Op::Bin(Bin::And, p, q) = self.insts[ai as usize].op
+                        {
+                            let inner_i32 = if self.int_k(q) == Some((32, 0x7FFF_FFFF)) {
+                                Some(p)
+                            } else if self.int_k(p) == Some((32, 0x7FFF_FFFF)) {
+                                Some(q)
+                            } else {
+                                None
+                            };
+                            if let Some(V::Inst(bi)) = inner_i32
+                                && let Op::Cast(Cast::Bitcast, f_val) = self.insts[bi as usize].op
+                                && self.type_of(f_val) == ty
+                            {
+                                if self.is_nonneg_f32(sf, f_val, 4) {
+                                    return Some(f_val);
+                                }
+                                if let Some(uf) = sf.unary_f32 {
+                                    let op_fabs = self.i32(6);
+                                    self.insts[i as usize].op = Op::Call(uf, vec![op_fabs, f_val]);
+                                    *changed = true;
+                                    return None;
+                                }
+                            }
+                        }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
                         match self.consts[c as usize].1 {
@@ -1274,6 +1423,18 @@ impl Module {
                     && self.max_u32(sf.binary_i32, b, 8) <= x
                 {
                     return Some(b);
+                }
+                None
+            }
+            Op::Call(f, ref args)
+                if Some(f) == sf.unary_f32
+                    && args.len() == 2
+                    && self.int_k(args[0]) == Some((32, 6)) =>
+            {
+                // Wave 6A: `FAbs(x) == x` whenever `x` is already provably non-negative (and not NaN).
+                let x = args[1];
+                if self.is_nonneg_f32(sf, x, 4) {
+                    return Some(x);
                 }
                 None
             }
@@ -1392,6 +1553,59 @@ impl Module {
         self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
             matches!(self.insts[i as usize].op, Op::Call(f, _) if is_store[f as usize])
         })
+    }
+
+    /// Whether the program contains any atomic operation (cross-threadgroup
+    /// synchronization where a UAV read in a write-free loop may spin-wait).
+    fn has_atomics(&self) -> bool {
+        let is_atomic: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                name.starts_with("atomic")
+            })
+            .collect();
+        self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+            matches!(
+                self.insts[i as usize].op,
+                Op::AtomicRmw(..) | Op::CmpXchg(..)
+            ) || matches!(self.insts[i as usize].op, Op::Call(f, _) if is_atomic[f as usize])
+        })
+    }
+
+    /// True if instruction `i`'s resource handle (`args[1]`) comes from an
+    /// `annotateHandle(..., ResourceProperties { word0, .. })` with `IsUAV == 0`
+    /// (`word0 & 0x1000 == 0`), proving it is a read-only SRV (never a UAV).
+    fn is_srv_read(&self, i: u32, ff: &FixedFuncs) -> bool {
+        let Some(annotate) = ff.annotate else {
+            return false;
+        };
+        let Op::Call(_, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let Some(&V::Inst(h)) = args.get(1) else {
+            return false;
+        };
+        let Op::Call(f, a_args) = &self.insts[h as usize].op else {
+            return false;
+        };
+        if *f != annotate {
+            return false;
+        }
+        let Some(&V::Const(props_c)) = a_args.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[props_c as usize].1 else {
+            return false;
+        };
+        let Some(&w0_c) = fields.first() else {
+            return false;
+        };
+        match self.consts[w0_c as usize].1 {
+            Const::Int(w0) => (w0 as u32 & 0x1000) == 0,
+            _ => false,
+        }
     }
 
     fn fixed_funcs(&self) -> FixedFuncs {
@@ -1928,6 +2142,7 @@ impl Module {
         let allow_fixed = passes & FIXED != 0;
         let every_buf_fixed = allow_fixed && !self.stores_to_buffers();
         let every_tex_fixed = allow_fixed && !self.stores_to_textures();
+        let shader_has_atomics = self.has_atomics();
         let ff = self.fixed_funcs();
 
         // Precompute function categories for wave-uniformity & Tier-1 metadata.
@@ -1994,7 +2209,9 @@ impl Module {
                             args.iter().all(|&x| op_uniform(&uniform, x))
                         } else if is_meta_fn[fi] || is_heap_fn[fi] || is_pure_alu_fn[fi] {
                             args.iter().all(|&x| op_uniform(&uniform, x))
-                        } else if allow_fixed && self.fixed_read(i, every_buf_fixed, every_tex_fixed, &ff) {
+                        } else if allow_fixed && self.fixed_read(i, true, true, &ff) {
+                            // Wave 6B: a buffer/texture read with uniform handle and uniform
+                            // coordinates produces a wave-uniform value across active lanes.
                             args.iter().all(|&x| op_uniform(&uniform, x))
                         } else {
                             false
@@ -2050,6 +2267,17 @@ impl Module {
             }
 
             let compact_loop = members.len() <= 32;
+            // Wave 6B: in atomic-free shaders that write to UAVs outside this loop
+            // (e.g. a compute shader's final `textureStore`/`rawBufferStore` after
+            // its raymarch loop), a write-free loop's proven-SRV (`IsUAV == 0`)
+            // buffer/texture reads cannot be mutated during iteration.
+            let loop_has_writes = members.iter().any(|&b| {
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .any(|&i| self.class(&effects, i) == Effect::Writes)
+            });
+            let loop_srv_fixed = allow_fixed && !shader_has_atomics && !loop_has_writes;
             let mut inv = vec![false; self.insts.len()];
             let mut want = vec![false; self.insts.len()];
 
@@ -2093,10 +2321,17 @@ impl Module {
                                 // immutable, fault-free, 1 dword -> always hoist when invariant.
                                 (me || u, true)
                             }
-                            Op::Call(_, _) if (every_buf_fixed || every_tex_fixed) && self.fixed_read(i, every_buf_fixed, every_tex_fixed, &ff) => {
-                                // General immutable SRV/explicit-LOD texture read:
+                            Op::Call(_, _)
+                                if ((every_buf_fixed || every_tex_fixed)
+                                    && self.fixed_read(i, every_buf_fixed, every_tex_fixed, &ff))
+                                    || (loop_srv_fixed
+                                        && self.is_srv_read(i, &ff)
+                                        && self.fixed_read(i, true, true, &ff)) =>
+                            {
+                                // General immutable SRV/explicit-LOD texture read (or proven-SRV
+                                // read inside a write-free loop of an atomic-free shader):
                                 // hoist unconditionally if `must_exec`, or if wave-uniform
-                                // inside a compact inner loop (keeps outer-loop UR pressure low).
+                                // inside a compact inner loop.
                                 let ok = me || (compact_loop && u);
                                 (ok, ok)
                             }
@@ -2223,18 +2458,25 @@ impl Module {
     }
 
     /// Narrows `dx.op.rawBufferLoad.*` component masks (`15 -> 7/3/1`,
-    /// `7 -> 3/1`, `3 -> 1`) to the tightest valid DXIL prefix covering the
+    /// `7 -> 3/1`, `3 -> 1`) to the tightest valid DXIL range covering the
     /// lanes actually extracted from each load result.
+    ///
+    /// Wave 5D: also trims dead *leading* lanes on 32-bit `rawBufferLoad.{f32,i32}`
+    /// (e.g. a `mask=15` load where only lane 3 is extracted -> `mask=1` at
+    /// `offset + 12` with `extractvalue ..., 0`) whenever advancing the byte
+    /// offset is provably non-wrapping (`max_u32 <= u32::MAX - 16`).
     fn narrow_raw_loads(&mut self) {
-        let is_raw_load: Vec<bool> = self
-            .funcs
-            .iter()
-            .map(|f| {
-                f.name
-                    .strip_prefix("dx.op.")
-                    .is_some_and(|s| s.starts_with("rawBufferLoad."))
-            })
-            .collect();
+        let mut is_raw_load = Vec::with_capacity(self.funcs.len());
+        let mut is_raw32 = Vec::with_capacity(self.funcs.len());
+        let mut bin_i32 = None;
+        for (idx, f) in self.funcs.iter().enumerate() {
+            let short = f.name.strip_prefix("dx.op.");
+            is_raw_load.push(short.is_some_and(|s| s.starts_with("rawBufferLoad.")));
+            is_raw32.push(f.name == "dx.op.rawBufferLoad.f32" || f.name == "dx.op.rawBufferLoad.i32");
+            if f.name == "dx.op.binary.i32" {
+                bin_i32 = Some(idx as u32);
+            }
+        }
         if !is_raw_load.iter().any(|&x| x) {
             return;
         }
@@ -2268,7 +2510,14 @@ impl Module {
             }
         }
 
-        let mut updates: Vec<(u32, u8)> = Vec::new();
+        const MAX_RAW_OFF: u32 = 2_147_483_584;
+        enum Trim {
+            TrailingMask { inst: u32, mask: u8 },
+            StructShift { inst: u32, elem_off: u32, mask: u8, align: u32, lowest: u32 },
+            RawConstShift { inst: u32, byte_off: u32, mask: u8, align: u32, lowest: u32 },
+            RawAddShift { block: usize, inst: u32, old_off: V, shift_bytes: u32, mask: u8, align: u32, lowest: u32 },
+        }
+        let mut updates: Vec<Trim> = Vec::new();
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
@@ -2286,17 +2535,152 @@ impl Module {
                 let Some((8, cur_mask)) = self.int_k(args[4]) else {
                     continue;
                 };
-                let highest = 7 - used_lanes[i as usize].leading_zeros();
+                let bits = used_lanes[i as usize];
+                let highest = 7 - bits.leading_zeros();
+                let lowest = bits.trailing_zeros();
+
+                // Wave 5D: try trimming dead leading lanes when `lowest > 0` on 32-bit rawBufferLoad.
+                if lowest > 0 && is_raw32[*f as usize] {
+                    let shift_bytes = lowest * 4;
+                    let shifted_mask = (1u8 << (highest - lowest + 1)) - 1;
+                    let cur_align = self.int_k(args[5]).map_or(4, |k| k.1 as u32);
+                    let new_align = cur_align.min(if lowest % 2 == 0 { 8 } else { 4 });
+                    let elem_undef = matches!(
+                        args[3],
+                        V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
+                    );
+                    if let Some((32, elem_off)) = self.int_k(args[3]) {
+                        // StructuredBuffer: constant `elementOffset` in `args[3]` (zero new insts).
+                        if let Some(new_elem) = (elem_off as u32).checked_add(shift_bytes)
+                            && new_elem <= MAX_RAW_OFF
+                        {
+                            updates.push(Trim::StructShift {
+                                inst: i,
+                                elem_off: new_elem,
+                                mask: shifted_mask,
+                                align: new_align,
+                                lowest,
+                            });
+                            continue;
+                        }
+                    } else if elem_undef {
+                        // ByteAddressBuffer: byte offset in `args[2]`.
+                        if let Some((32, byte_off)) = self.int_k(args[2]) {
+                            if let Some(new_off) = (byte_off as u32).checked_add(shift_bytes)
+                                && new_off <= MAX_RAW_OFF
+                            {
+                                updates.push(Trim::RawConstShift {
+                                    inst: i,
+                                    byte_off: new_off,
+                                    mask: shifted_mask,
+                                    align: new_align,
+                                    lowest,
+                                });
+                                continue;
+                            }
+                        } else if self.max_u32(bin_i32, args[2], 8) <= u32::MAX - 16 {
+                            updates.push(Trim::RawAddShift {
+                                block: b,
+                                inst: i,
+                                old_off: args[2],
+                                shift_bytes,
+                                mask: shifted_mask,
+                                align: new_align,
+                                lowest,
+                            });
+                            continue;
+                        }
+                    }
+                }
+
                 let needed = (1u8 << (highest + 1)) - 1;
                 if needed < cur_mask as u8 {
-                    updates.push((i, needed));
+                    updates.push(Trim::TrailingMask { inst: i, mask: needed });
                 }
             }
         }
-        for (i, needed) in updates {
-            let k = self.i8(needed);
-            if let Op::Call(_, ref mut args) = self.insts[i as usize].op {
-                args[4] = k;
+
+        let mut lane_bias: Vec<u32> = vec![0; self.insts.len()];
+        let mut any_shifted = false;
+        let mut insert_before: FxHashMap<usize, Vec<(u32, u32)>> = FxHashMap::default();
+        for upd in updates {
+            match upd {
+                Trim::TrailingMask { inst, mask } => {
+                    let k = self.i8(mask);
+                    if let Op::Call(_, ref mut args) = self.insts[inst as usize].op {
+                        args[4] = k;
+                    }
+                }
+                Trim::StructShift { inst, elem_off, mask, align, lowest } => {
+                    let ke = self.i32(elem_off);
+                    let km = self.i8(mask);
+                    let ka = self.i32(align);
+                    if let Op::Call(_, ref mut args) = self.insts[inst as usize].op {
+                        args[3] = ke;
+                        args[4] = km;
+                        args[5] = ka;
+                    }
+                    lane_bias[inst as usize] = lowest;
+                    any_shifted = true;
+                }
+                Trim::RawConstShift { inst, byte_off, mask, align, lowest } => {
+                    let ko = self.i32(byte_off);
+                    let km = self.i8(mask);
+                    let ka = self.i32(align);
+                    if let Op::Call(_, ref mut args) = self.insts[inst as usize].op {
+                        args[2] = ko;
+                        args[4] = km;
+                        args[5] = ka;
+                    }
+                    lane_bias[inst as usize] = lowest;
+                    any_shifted = true;
+                }
+                Trim::RawAddShift { block, inst, old_off, shift_bytes, mask, align, lowest } => {
+                    let i32_ty = self.type_of(old_off);
+                    let ks = self.i32(shift_bytes);
+                    let add_id = self.insts.len() as u32;
+                    self.insts.push(Inst { ty: i32_ty, op: Op::Bin(Bin::Add, old_off, ks) });
+                    let km = self.i8(mask);
+                    let ka = self.i32(align);
+                    if let Op::Call(_, ref mut args) = self.insts[inst as usize].op {
+                        args[2] = V::Inst(add_id);
+                        args[4] = km;
+                        args[5] = ka;
+                    }
+                    insert_before.entry(block).or_default().push((inst, add_id));
+                    lane_bias[inst as usize] = lowest;
+                    any_shifted = true;
+                }
+            }
+        }
+        for (b, pairs) in insert_before {
+            let mut by_target: FxHashMap<u32, u32> = FxHashMap::default();
+            for (target, added) in pairs {
+                by_target.insert(target, added);
+            }
+            let old_body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(old_body.len() + by_target.len());
+            for inst in old_body {
+                if let Some(&added) = by_target.get(&inst) {
+                    new_body.push(added);
+                }
+                new_body.push(inst);
+            }
+            self.blocks[b].body = new_body;
+        }
+        if any_shifted {
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &i in &blk.body {
+                    if let Op::Extract(V::Inst(src), ref mut lane) = self.insts[i as usize].op {
+                        let bias = lane_bias.get(src as usize).copied().unwrap_or(0);
+                        if bias > 0 {
+                            *lane -= bias;
+                        }
+                    }
+                }
             }
         }
     }
@@ -3404,5 +3788,176 @@ mod tests {
             })
             .collect();
         assert_eq!(masks, vec![15, 1], "expected 4 contiguous loads -> 1 mask=15 and post-store load -> mask=1");
+    }
+
+    #[test]
+    fn wave5d_and_wave6ab_leading_lane_trim_bitcast_fabs_and_write_free_loop_licm() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_bind = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let cb_ret_i32 = m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+
+        let bind_ty = m.func_ty(handle, vec![i32t, res_bind, i32t, i1t]);
+        let ann_ty = m.func_ty(handle, vec![i32t, handle, res_props]);
+        let cb_ty = m.func_ty(cb_ret_i32, vec![i32t, handle, i32t]);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let un_f32_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let load_ty = m.func_ty(res_ret_f32, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        let store_ty = m.func_ty(
+            void,
+            vec![i32t, handle, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t],
+        );
+
+        let f_bind = m.function("dx.op.createHandleFromBinding", bind_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let f_cb = m.function("dx.op.cbufferLoadLegacy.i32", cb_ty, Some(Attr::ReadOnly), false);
+        let f_bin = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let f_un = m.function("dx.op.unary.f32", un_f32_ty, Some(Attr::ReadNone), false);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+        let f_store = m.function("dx.op.rawBufferStore.f32", store_ty, None, false);
+
+        let b0 = m.new_block();
+        let b_loop = m.new_block();
+        let b_exit = m.new_block();
+
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c8 = m.i32(8);
+        let c11 = m.i32(11);
+        let c13 = m.i32(13);
+        let c16 = m.i32(16);
+        let c_max = m.i32(2_147_483_584);
+        let c_abs_mask = m.i32(0x7FFF_FFFF);
+        let c_sign_bit = m.i32(0x8000_0000);
+        let b_false = m.bool(false);
+        let undef = m.undef(i32t);
+        let mask15 = m.i8(15);
+
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let op_umin = m.i32(40);
+        let op_fabs = m.i32(6);
+        let op_load = m.i32(139);
+        let op_store = m.i32(140);
+        let c_space = m.i32(ROOT_CBV_SPACE);
+        let cls_srv = m.i8(0);
+        let cls_uav = m.i8(1);
+        let cls_cbv = m.i8(2);
+
+        let bind_cb = m.aggregate(res_bind, &[c0, c0, c0, cls_cbv]);
+        let bind_srv = m.aggregate(res_bind, &[c0, c0, c_space, cls_srv]);
+        let bind_uav = m.aggregate(res_bind, &[c1, c1, c_space, cls_uav]);
+        let props_cb = m.aggregate(res_props, &[c13, c16]);
+        let props_buf = m.aggregate(res_props, &[c11, c0]);
+
+        let h_cb_r = m.call(b0, f_bind, vec![op_bind, bind_cb, c0, b_false]);
+        let h_cb = m.call(b0, f_ann, vec![op_ann, h_cb_r, props_cb]);
+        let cb = m.call(b0, f_cb, vec![op_cb, h_cb, c0]);
+        let idx_in = m.extract(b0, cb, 0);
+        let n_iters = m.extract(b0, cb, 1);
+
+        let h_srv_r = m.call(b0, f_bind, vec![op_bind, bind_srv, c0, b_false]);
+        let h_srv = m.call(b0, f_ann, vec![op_ann, h_srv_r, props_buf]);
+        let h_uav_r = m.call(b0, f_bind, vec![op_bind, bind_uav, c1, b_false]);
+        let h_uav = m.call(b0, f_ann, vec![op_ann, h_uav_r, props_buf]);
+
+        // Wave 6A: chained add constants + double XOR cancellation + bitcast-and-bitcast -> FAbs
+        let a1 = m.bin(b0, Bin::Add, idx_in, c4);
+        let a2 = m.bin(b0, Bin::Add, a1, c8); // folds to idx_in + 12
+        let cl = m.call(b0, f_bin, vec![op_umin, a2, c_max]);
+
+        // Wave 5D: mask=15 load where ONLY lane 3 is extracted -> must trim to mask=1 at cl + 12!
+        let ld_trim = m.call(b0, f_load, vec![op_load, h_srv, cl, undef, mask15, c16]);
+        let lane3 = m.extract(b0, ld_trim, 3);
+        let bits1 = m.cast(b0, Cast::Bitcast, lane3, i32t);
+        let flip1 = m.bin(b0, Bin::Xor, bits1, c_sign_bit);
+        let flip2 = m.bin(b0, Bin::Xor, flip1, c_sign_bit); // cancels back to bits1
+        let masked = m.bin(b0, Bin::And, flip2, c_abs_mask);
+        let abs1 = m.cast(b0, Cast::Bitcast, masked, f32t); // becomes FAbs(lane3)
+        let abs2 = m.call(b0, f_un, vec![op_fabs, abs1]); // redundant FAbs(FAbs) -> abs1
+        m.terminate(b0, Term::Br(b_loop));
+
+        // Write-free loop reading invariant SRV at offset 16 (shader stores AFTER the loop!)
+        let phi_i = m.phi(b_loop, i32t);
+        let phi_acc = m.phi(b_loop, f32t);
+        let ld_inv = m.call(b_loop, f_load, vec![op_load, h_srv, c16, undef, mask15, c16]);
+        let v_inv = m.extract(b_loop, ld_inv, 2); // ONLY lane 2 extracted -> mask=1 at offset 24!
+        let acc_next = m.bin(b_loop, Bin::Add, phi_acc, v_inv);
+        let i_next = m.bin(b_loop, Bin::Add, phi_i, c1);
+        let cond = m.cmp(b_loop, pred::IULT, i_next, n_iters);
+        m.set_phi(phi_i, vec![(c0, b0), (i_next, b_loop)]);
+        m.set_phi(phi_acc, vec![(abs2, b0), (acc_next, b_loop)]);
+        m.terminate(b_loop, Term::CondBr(cond, b_loop, b_exit));
+
+        // Store AFTER the loop -> makes `stores_to_buffers() == true` globally!
+        m.call(
+            b_exit,
+            f_store,
+            vec![op_store, h_uav, c0, undef, acc_next, acc_next, acc_next, acc_next, mask15, c4],
+        );
+        m.terminate(b_exit, Term::Ret);
+
+        m.optimise(ALL);
+
+        // 1) Verify write-free loop LICM hoisted `ld_inv` OUT of `b_loop`!
+        let loads_in_loop = m.blocks[b_loop]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(
+                    &m.insts[i as usize].op,
+                    Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"
+                )
+            })
+            .count();
+        assert_eq!(loads_in_loop, 0, "write-free loop invariant rawBufferLoad must be hoisted out of loop");
+
+        // 2) Verify Wave 5D trimmed BOTH mask=15 loads (lane 3 & lane 2) to mask=1!
+        let load_masks_and_offs: Vec<(u64, Option<u64>)> = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter_map(|&i| {
+                let Op::Call(f, args) = &m.insts[i as usize].op else { return None };
+                (m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32").then(|| {
+                    (m.int_k(args[4]).unwrap().1, m.int_k(args[2]).map(|k| k.1))
+                })
+            })
+            .collect();
+        assert_eq!(load_masks_and_offs.len(), 2);
+        assert!(load_masks_and_offs.iter().all(|&(mask, _)| mask == 1), "both leading-dead loads must narrow to mask=1: {load_masks_and_offs:?}");
+        assert!(load_masks_and_offs.iter().any(|&(_, off)| off == Some(24)), "constant offset 16 + lane 2*4 must become 24: {load_masks_and_offs:?}");
+
+        // 3) Verify Wave 6A eliminated double XOR and collapsed bitcast+and+bitcast+FAbs into ONE FAbs!
+        let fabs_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(
+                    &m.insts[i as usize].op,
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.unary.f32" && m.int_k(args[0]) == Some((32, 6))
+                )
+            })
+            .count();
+        let xor_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Xor, _, _)))
+            .count();
+        assert_eq!(fabs_count, 1, "bitcast+and+bitcast+FAbs should collapse into 1 FAbs");
+        assert_eq!(xor_count, 0, "double sign-bit XOR should cancel completely");
     }
 }
