@@ -165,6 +165,48 @@ pub extern "C" fn ys_gpu_bridge_init(
                 .try_init();
         }
 
+        // Ensure NVIDIA's D3D12 per-app shader heap (DRS 0x001ABC0F) is raised from the 512 MiB
+        // default to 2048 MiB so extended open-world play does not hit 0x887A0005 Device Removed.
+        let current_exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| foxhunt_gpu::nvprofile::DEFAULT_EXE.to_owned());
+        match foxhunt_gpu::nvprofile::query_status(&current_exe_name) {
+            foxhunt_gpu::nvprofile::NvProfileStatus::NoNvidiaDriver => {}
+            foxhunt_gpu::nvprofile::NvProfileStatus::Configured { profile_name, mb }
+                if mb >= foxhunt_gpu::nvprofile::RECOMMENDED_MB =>
+            {
+                let msg = format!(
+                    "NVIDIA DRS shader heap active for {current_exe_name}: {mb} MiB (profile \"{profile_name}\")"
+                );
+                log_msg(&format!("[GPU-BRIDGE] {msg}"));
+                tracing::info!("{msg}");
+            }
+            foxhunt_gpu::nvprofile::NvProfileStatus::Configured { .. }
+            | foxhunt_gpu::nvprofile::NvProfileStatus::Default512 { .. } => {
+                match foxhunt_gpu::nvprofile::ensure_shader_heap(
+                    &current_exe_name,
+                    foxhunt_gpu::nvprofile::RECOMMENDED_MB,
+                ) {
+                    Ok(ok_msg) => {
+                        log_msg(&format!("[GPU-BRIDGE] NVIDIA DRS auto-configured: {ok_msg}"));
+                        tracing::info!("NVIDIA DRS auto-configured: {ok_msg}");
+                    }
+                    Err(err) => {
+                        log_msg(&format!(
+                            "[GPU-BRIDGE] WARNING: NVIDIA shader heap is still at default 512 MiB ({err}); run YellowstoneLauncher.exe --apply-nv-profile 2048"
+                        ));
+                        tracing::warn!(
+                            "NVIDIA shader heap still at default 512 MiB ({err}); run YellowstoneLauncher.exe --apply-nv-profile 2048"
+                        );
+                    }
+                }
+            }
+            foxhunt_gpu::nvprofile::NvProfileStatus::Error(e) => {
+                tracing::debug!("NVIDIA DRS query note: {e}");
+            }
+        }
+
         let series_s = std::env::var("YS_CONSOLE")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "series-s" | "s" | "lockhart"));

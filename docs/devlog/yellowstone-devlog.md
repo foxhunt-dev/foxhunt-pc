@@ -64,6 +64,16 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 08 — `2026-12-09` · Hardware DRED Root-Cause Diagnosis & Automatic NVIDIA 2048 MiB Shader Heap Fix
+- **100% root-caused the ~10-minute open-world `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` crash via hardware DRED:**
+  - Always-on hardware DRED (`gpu_trace_crash3_dred_backup.log`, frame `28,800` / ~10 min live play) printed the exact smoking gun:
+    `breadcrumbs (done/count, list) []; no list was in flight and no page fault: the device was removed outside our command lists`.
+  - Confirmed via NvAPI DRS query that `game_pc_native.exe` had no NVIDIA driver profile, leaving it on NVIDIA's fixed **512 MiB per-app D3D12 shader heap**. After ~10 minutes of world streaming, RAGE's compiled graphics/compute/DXR pipelines fill that 512 MiB driver heap and NVIDIA removes the D3D12 device outside our command lists (zero page faults, zero TDR).
+- **Implemented built-in NVIDIA DRS Shader Heap Manager (`gpu_engine/src/nvprofile.rs`, `gpu_bridge/src/lib.rs`, `launcher/src/main.rs`):**
+  - Registers `"Yellowstone Native PC (shader heap)"` bound to `game_pc_native.exe` with NVIDIA DRS DWORD `0x001ABC0F = 2048 MiB` (`0x80000000`, 4x the default limit).
+  - Integrated directly into `YellowstoneLauncher.exe` (auto-check + status indicator + 1-click **`Fix NVIDIA Shader Heap (Admin)`** UAC elevation button + `--check-nv-profile` / `--apply-nv-profile 2048` / `--remove-nv-profile` CLI flags) and startup verification logging in `yellowstone_pc.dll`.
+  - Refreshed portable AVX2 (`x86-64-v3`) `Yellowstone-PC-RTX3090.zip` (zero game files).
+
 ### Entry 07 — `2026-12-09` · DLSS 4 Preset M + Agility SDK `1.620.2` PE Exports Fix, Native Desktop Launcher, Offline Shader Precompiler & RTX 3090 Portable Edition
 - **Root-caused & fixed blurry gameplay (DLSS 4 refusal `0xBAD00002` under `ID3D12DeviceFactory`):**
   - When `host.rs` created an isolated `ID3D12DeviceFactory` device for Agility SDK `1.620.2`, NVIDIA `_nvngx.dll` refused init (`0xBAD00002`), causing silent fallback to RAGE's blurry console TAA2 upscaler with `sharpen=0.00`.

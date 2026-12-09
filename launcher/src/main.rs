@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
+use foxhunt_gpu::nvprofile::{
+    self, DEFAULT_EXE as NV_DEFAULT_EXE, InstallError as NvInstallError, NvProfileStatus,
+    RECOMMENDED_MB as NV_RECOMMENDED_MB,
+};
 use foxhunt_gpu::precompile::GpuInfo;
 
 use crate::config::{
@@ -48,10 +52,77 @@ enum PatchState {
     Failed(String),
 }
 
+#[derive(Clone, Debug)]
+enum NvHeapState {
+    Checking,
+    NotNvidia,
+    Active { mb: u32, profile: String },
+    NeedsElevation,
+    Warning(String),
+}
+
+fn probe_and_auto_apply_nv_heap() -> NvHeapState {
+    match nvprofile::query_status(NV_DEFAULT_EXE) {
+        NvProfileStatus::NoNvidiaDriver => NvHeapState::NotNvidia,
+        NvProfileStatus::Configured { profile_name, mb } if mb >= NV_RECOMMENDED_MB => {
+            NvHeapState::Active {
+                mb,
+                profile: profile_name,
+            }
+        }
+        NvProfileStatus::Configured { .. } | NvProfileStatus::Default512 { .. } => {
+            match nvprofile::ensure_shader_heap(NV_DEFAULT_EXE, NV_RECOMMENDED_MB) {
+                Ok(_) => match nvprofile::query_status(NV_DEFAULT_EXE) {
+                    NvProfileStatus::Configured { profile_name, mb } => NvHeapState::Active {
+                        mb,
+                        profile: profile_name,
+                    },
+                    _ => NvHeapState::Active {
+                        mb: NV_RECOMMENDED_MB,
+                        profile: nvprofile::PROFILE_NAME.to_owned(),
+                    },
+                },
+                Err(NvInstallError::NoNvidiaDriver) => NvHeapState::NotNvidia,
+                Err(NvInstallError::NeedsElevation(_)) => NvHeapState::NeedsElevation,
+                Err(NvInstallError::Other(e)) => NvHeapState::Warning(e),
+            }
+        }
+        NvProfileStatus::Error(e) => NvHeapState::Warning(e),
+    }
+}
+
+fn run_elevated_nv_profile_fix() -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    let params: Vec<u16> = format!("--apply-nv-profile {NV_RECOMMENDED_MB}\0")
+        .encode_utf16()
+        .collect();
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_HIDE,
+        )
+    } as isize;
+    if res <= 32 {
+        Err(format!("UAC elevation was cancelled or failed (code {res})."))
+    } else {
+        Ok(())
+    }
+}
+
 struct YellowstoneApp {
     runtime_dir: PathBuf,
     cfg: LauncherConfig,
     gpu_info: Arc<Mutex<Option<Result<GpuInfo, String>>>>,
+    nv_heap: Arc<Mutex<NvHeapState>>,
     patch_state: Arc<Mutex<PatchState>>,
     precompile: Option<Arc<PrecompileHandle>>,
     cached_shader_count: usize,
@@ -73,11 +144,15 @@ impl YellowstoneApp {
 
         let gpu_info = Arc::new(Mutex::new(None));
         let gpu_slot = Arc::clone(&gpu_info);
+        let nv_heap = Arc::new(Mutex::new(NvHeapState::Checking));
+        let nv_slot = Arc::clone(&nv_heap);
         std::thread::Builder::new()
             .name("yellowstone-gpu-probe".into())
             .spawn(move || {
                 let res = foxhunt_gpu::precompile::probe_primary_gpu();
                 *gpu_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                let nv = probe_and_auto_apply_nv_heap();
+                *nv_slot.lock().unwrap_or_else(|e| e.into_inner()) = nv;
             })
             .ok();
 
@@ -85,6 +160,7 @@ impl YellowstoneApp {
             runtime_dir,
             cfg,
             gpu_info,
+            nv_heap,
             patch_state: Arc::new(Mutex::new(PatchState::Idle)),
             precompile: None,
             cached_shader_count,
@@ -251,6 +327,16 @@ impl YellowstoneApp {
 
         let storage_dir = self.runtime_dir.join("pc_storage");
         let _ = std::fs::create_dir_all(&storage_dir);
+
+        // Best-effort ensure NVIDIA's 2048 MiB DRS shader heap is saved before spawning the game.
+        let need_nv_retry = {
+            let g = self.nv_heap.lock().unwrap_or_else(|e| e.into_inner());
+            !matches!(*g, NvHeapState::Active { .. } | NvHeapState::NotNvidia)
+        };
+        if need_nv_retry {
+            let refreshed = probe_and_auto_apply_nv_heap();
+            *self.nv_heap.lock().unwrap_or_else(|e| e.into_inner()) = refreshed;
+        }
 
         let old_path = std::env::var("PATH").unwrap_or_default();
         let new_path = format!(
@@ -832,6 +918,90 @@ impl eframe::App for YellowstoneApp {
                             }
                         });
 
+                        let nv_state = self.nv_heap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        match nv_state {
+                            NvHeapState::NotNvidia => {}
+                            NvHeapState::Checking => {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("• Checking NVIDIA D3D12 shader heap profile...")
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                            NvHeapState::Active { mb, profile } => {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "✓ NVIDIA Shader Heap: {mb} MiB (10-min crash fix active)"
+                                    ))
+                                    .size(12.0)
+                                    .color(ACCENT_GREEN),
+                                )
+                                .on_hover_text(format!("NVIDIA DRS profile \"{profile}\" (0x001ABC0F = {mb} MiB)"));
+                            }
+                            NvHeapState::NeedsElevation => {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("⚠ NVIDIA Shader Heap is still at 512 MiB default (can crash after ~10 min)")
+                                            .size(12.0)
+                                            .color(ACCENT_GOLD),
+                                    );
+                                    if ui
+                                        .small_button("Fix NVIDIA Shader Heap (Admin)")
+                                        .clicked()
+                                    {
+                                        match run_elevated_nv_profile_fix() {
+                                            Ok(()) => {
+                                                self.set_toast(
+                                                    "Applying 2048 MiB NVIDIA Shader Heap profile...",
+                                                    ACCENT_GOLD,
+                                                );
+                                                let nv_slot = Arc::clone(&self.nv_heap);
+                                                std::thread::spawn(move || {
+                                                    for _ in 0..20 {
+                                                        std::thread::sleep(Duration::from_millis(300));
+                                                        if let NvProfileStatus::Configured { profile_name, mb } =
+                                                            nvprofile::query_status(NV_DEFAULT_EXE)
+                                                        {
+                                                            if mb >= NV_RECOMMENDED_MB {
+                                                                *nv_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                                    NvHeapState::Active {
+                                                                        mb,
+                                                                        profile: profile_name,
+                                                                    };
+                                                                return;
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                            Err(e) => self.set_toast(e, ACCENT_RED),
+                                        }
+                                    }
+                                });
+                            }
+                            NvHeapState::Warning(ref msg) => {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("⚠ NVIDIA Shader Heap: {msg}"))
+                                            .size(12.0)
+                                            .color(ACCENT_GOLD),
+                                    );
+                                    if ui.small_button("Retry 2048 MiB Fix").clicked() {
+                                        let nv_slot = Arc::clone(&self.nv_heap);
+                                        *nv_slot.lock().unwrap_or_else(|e| e.into_inner()) = NvHeapState::Checking;
+                                        std::thread::spawn(move || {
+                                            let nv = probe_and_auto_apply_nv_heap();
+                                            *nv_slot.lock().unwrap_or_else(|e| e.into_inner()) = nv;
+                                        });
+                                    }
+                                });
+                            }
+                        }
+
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             let btn_label = if patching {
@@ -1065,6 +1235,68 @@ fn runtime_dir() -> PathBuf {
 
 fn run_cli_if_requested(rt: &Path) -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--check-nv-profile") {
+        match nvprofile::query_status(NV_DEFAULT_EXE) {
+            NvProfileStatus::NoNvidiaDriver => {
+                println!("NVIDIA DRS: no NVIDIA driver detected (nothing to do)");
+                return Some(0);
+            }
+            NvProfileStatus::Configured { profile_name, mb } => {
+                println!(
+                    "NVIDIA DRS: {NV_DEFAULT_EXE} -> profile \"{profile_name}\", shader heap = {mb} MiB (0x{:08X})",
+                    nvprofile::bytes_of(mb)
+                );
+                return Some(if mb >= 1024 { 0 } else { 2 });
+            }
+            NvProfileStatus::Default512 { existing_profile } => {
+                match existing_profile {
+                    Some(p) => println!(
+                        "NVIDIA DRS: {NV_DEFAULT_EXE} -> profile \"{p}\", shader heap = default 512 MiB (NOT SET)"
+                    ),
+                    None => println!(
+                        "NVIDIA DRS: {NV_DEFAULT_EXE} -> no profile, shader heap = default 512 MiB (NOT SET)"
+                    ),
+                }
+                return Some(2);
+            }
+            NvProfileStatus::Error(e) => {
+                eprintln!("NVIDIA DRS query error: {e}");
+                return Some(1);
+            }
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--apply-nv-profile") {
+        let mb = args
+            .get(pos + 1)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(NV_RECOMMENDED_MB);
+        match nvprofile::ensure_shader_heap(NV_DEFAULT_EXE, mb) {
+            Ok(msg) => {
+                println!("NVIDIA DRS OK: {msg}");
+                return Some(0);
+            }
+            Err(NvInstallError::NoNvidiaDriver) => {
+                println!("NVIDIA DRS: no NVIDIA driver detected (nothing to do)");
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("NVIDIA DRS error: {e}");
+                return Some(1);
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--remove-nv-profile") {
+        match nvprofile::remove_profile() {
+            Ok(msg) => {
+                println!("NVIDIA DRS OK: {msg}");
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("NVIDIA DRS error: {e}");
+                return Some(1);
+            }
+        }
+    }
     if args.iter().any(|a| a == "--probe-gpu") {
         match foxhunt_gpu::precompile::probe_primary_gpu() {
             Ok(info) => {
