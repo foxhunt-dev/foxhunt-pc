@@ -224,6 +224,7 @@ pub(crate) fn behind(
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
+    merged_barriers: &mut crate::barriers::MergedBarriers,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
@@ -255,6 +256,13 @@ pub(crate) fn behind(
         from.extend(back);
     }
     let list = last.record_behind(|list| {
+        // Wave 9C: fold any trailing coalesced barrier-only lists straight into the head
+        // of this copyback list before the readback texture transitions & copies.
+        if !merged_barriers.is_empty()
+            && let Ok(list7) = windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(list)
+        {
+            merged_barriers.record_and_clear(&list7);
+        }
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);

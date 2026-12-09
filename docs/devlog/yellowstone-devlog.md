@@ -66,6 +66,30 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 17 — `2026-12-09` · DXIL Wave 9A/9B (Direct `FMad` Lowering + Sign-of-Zero-Blind `v_mul_legacy_f32` Guard Elision) & Wave 9C Inter-List Barrier Folding (`-33%` Inter-List Submission Gaps)
+- **DXIL Wave 9A/9B (`crates/foxhunt-shader/src/emit/lower.rs`, `opt.rs`):**
+  - **Wave 9A (Direct `FMad` Lowering for Non-Legacy `v_mad_f32` / `v_madak_f32` / `v_madmk_f32` / `v_mac_f32`):** lowered non-legacy GFX10 MAD/MAC instructions straight to `dx.op.tertiary.f32(FMad)` (opcode 46) instead of separate `Bin::Mul` + `Bin::Add`, cutting intermediate IR and letting downstream `FMad` folding fire immediately.
+  - **Wave 9B (Sign-of-Zero-Blind `v_mul_legacy_f32` Guard Elision — `elide_legacy_muls()`):**
+    - Proves backward sign-of-zero blindness across the SSA graph (`Absorb`: float `Cmp`, `FpToSi`/`FpToUi`, `FAbs`, `Saturate`, `Cos`, `Exp`, `Frc`, `dx.op.sample*`, `storeOutput`/`storeVertexOutput`/`storePrimitiveOutput`; `Propagate`: float `Add`/`Sub`/`Mul`, `FMax`/`FMin`, `FMad`, `Sin`, `Sqrt`, `Round_*`, `dot*`, `Select`, `Phi`, and VGPR-roundtrip `Bitcast`; `Sensitive`: `FDiv`, `Rcp`, `Log`, `Rsqrt`, `legacyF32ToF16`, integer/bitwise ops, `rawBufferStore`/`bufferStore`/`textureStore`).
+    - Elides `select(oeq(x, 0.0), +0.0, fmul(a, b))` whenever the other factor is provably finite (exact for ALL `NaN`/`±Inf` up to `±0.0`) and `select(or(oeq(a, 0.0), oeq(b, 0.0)), +0.0, fmul(a, b))` when both factors are finite, auto-declaring `dx.op.tertiary.f32` if newly exposed `FAdd(FMul, c)` chains can fuse into `FMad`.
+    - Split `drop_dead_insts()` for mid-pipeline dead `bitcast` cleanup and fixed a latent multi-call out-of-bounds bug in `drop_unused_functions()` / `drop_unused_tables()` (restricting declaration renumbering strictly to live block instructions — caught by full 25,753-shader precompilation).
+  - **Verified DXIL Reductions (`dxc -dumpbin rc=0` on BOTH NVIDIA `wave32` AND AMD `wave64`):**
+    - `2af15279e972b948` (`#2` shader): **`16,449 -> 16,273` IR lines (`-176` lines, `-1,012 B`, `-112` `oeq0` guards, `-86` `select`s)**
+    - `b0e293b1b8fa5a77` (`#6` shader): **`2,802 -> 2,765` IR lines (`-37` lines, `-16` `oeq0` guards, `-16` `select`s)**
+    - `9b330a4c15bc3e97` (`#5` shader): **`7,972 -> 7,960` IR lines (`-12` lines, `-12` `oeq0` guards)**
+    - `456f02b52910aabc` (`#1` shader): **`988 -> 980` IR lines (`-8` lines)**
+  - Passed **`57/57`** `foxhunt-shader` unit & live D3D12 GPU tests (including new `wave9_sign_of_zero_blind_legacy_mul_elision_and_fmad_fusion`), **`1/1`** CTest, and precompiled all **`25,753 / 25,753`** retail shaders (`36/36` archives, `0` errors).
+- **Wave 9C Inter-List Submission Overhead Reduction (`gpu_engine/src/host.rs`, `copyback.rs`):**
+  - Folded pending `MergedBarriers` directly into the head of `Host::sync_list` (repeat-list syncs) and `copyback::behind` (trailing readback texture copies), eliminating standalone barrier-only command lists before sync and readback passes while keeping `behind_copies(queue)` unconditional before `send_groups`.
+- **Live Vice City Verification (`2560x1440` Full Series X Ultra, DLSS 4 Preset M Balanced + 20% NIS, Frame Gen OFF):**
+  - **`FOXHUNT_CARD_TIMES=1` GPU Profile Delta vs Wave 8:**
+    - `between lists: lists of one submission`: **`1.019 ms (115.1 gaps) -> 0.684 ms (107.6 gaps)` (`-0.335 ms/frame`, `-33%`)**
+    - `between lists: after list start, before a draw/dispatch`: **`0.414 ms (55.5 stretches) -> 0.297 ms (49.5 stretches)` (`-0.117 ms/frame`, `-28%`)**
+    - `between lists: after copies back behind the lists`: **`0.109 ms -> 0.098 ms` (`-0.011 ms/frame`)**
+    - Total measured inter-list GPU overhead cut: **`-0.463 ms/frame`**!
+  - Steady-state Vice City 3D telemetry (zero errors, zero dropped draws, `0 being made`): **`1.9 ms/frame` CPU prep** (down from `2.0–2.2 ms`), **`0.0 ms` copies**, **`61.6–63.4 FPS`** (`15.8–16.2 ms/frame`) on a denser `5,426–5,723`-draw Vice City traffic/TOD window.
+  - Refreshed portable AVX2 `Yellowstone-PC-Portable.zip` & `Yellowstone-PC-RTX3090.zip` (`ZERO_GAME_FILES_AUDIT=PASS`).
+
 ### Entry 16 — `2026-12-09` · Live GPU Pass Profile & DXIL Wave 8A/8B/8C (Hardware `legacyF32ToF16` RTZ + `lshr 31 -> slt` + `FMad` Fusion: `68.4–69.5 FPS` Full Series X Ultra `1440p`, `+10%` Raw FPS)
 - **Live GPU Pass & Per-Shader Millisecond Profile (`FOXHUNT_CARD_TIMES=1`, 295 Vice City frames):**
   - Identified the actual hottest shaders on RTX 5090: `#1` `pixel 456f02b52910aabc` (`PS_CompositeIndirectDrawBlend`, `0.616 ms`), `#2` `pixel 2af15279e972b948` (`PS_VehicleLiveryOffOnlyDeferred_NoDeform`, `0.576 ms`, `17,355` IR lines), `#5` `mesh 9b330a4c15bc3e97` (`0.230 ms`), and `#6` `pixel b0e293b1b8fa5a77` (`PS_DeferredTextured`, `0.229 ms`).

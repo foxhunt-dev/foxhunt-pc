@@ -480,6 +480,10 @@ impl Module {
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
+                    if passes & DEAD != 0 {
+                        self.drop_dead_insts();
+                    }
+                    changed |= self.elide_legacy_muls();
                     changed |= self.prune();
                 }
                 if !changed {
@@ -490,6 +494,10 @@ impl Module {
                 for _ in 0..3 {
                     let mut changed = self.merge(passes);
                     if passes & FOLD != 0 {
+                        if passes & DEAD != 0 {
+                            self.drop_dead_insts();
+                        }
+                        changed |= self.elide_legacy_muls();
                         changed |= self.prune();
                     }
                     if !changed {
@@ -879,9 +887,17 @@ impl Module {
             Op::Call(f, args)
                 if Some(*f) == sf.unary_f32
                     && args.len() == 2
-                    && self.int_k(args[0]) == Some((32, 6)) =>
+                    && matches!(self.int_k(args[0]), Some((32, 6))) =>
             {
                 self.is_bounded_f32(sf, args[1], depth - 1)
+            }
+            Op::Call(f, args)
+                if Some(*f) == sf.unary_f32
+                    && args.len() == 2
+                    && matches!(self.int_k(args[0]), Some((32, 12 | 13 | 22))) =>
+            {
+                // Cos (12), Sin (13) in [-1, 1] and Frc (22) in [0, 1) when input is finite.
+                self.is_finite_f32(sf, args[1], depth - 1)
             }
             Op::Call(f, args)
                 if Some(*f) == sf.binary_f32
@@ -1015,16 +1031,25 @@ impl Module {
                     && args.len() == 2
                     && self.int_k(args[0]) == Some((32, 7)) =>
             {
-                // DXIL Saturate clamps NaN to +0.0 and +/-Inf to 1.0/+0.0 -> always in [+0.0, 1.0].
+                // DXIL Saturate (7) is always finite in [0, 1] even on NaN/Inf.
                 true
             }
             Op::Call(f, args)
                 if Some(*f) == sf.unary_f32
                     && args.len() == 2
-                    && self.int_k(args[0]) == Some((32, 6)) =>
+                    && matches!(self.int_k(args[0]), Some((32, 6 | 12 | 13 | 22 | 26 | 27 | 28 | 29))) =>
             {
-                // FAbs of a finite value is finite.
+                // FAbs (6), Cos (12), Sin (13), Frc (22), and Round_* (26..=29) of a finite value are finite.
                 self.is_finite_f32(sf, args[1], depth - 1)
+            }
+            Op::Call(f, args)
+                if Some(*f) == sf.unary_f32
+                    && args.len() == 2
+                    && self.int_k(args[0]) == Some((32, 24)) =>
+            {
+                // Sqrt (24) of a finite non-negative value is finite.
+                self.is_finite_f32(sf, args[1], depth - 1)
+                    && self.is_nonneg_f32(sf, args[1], depth - 1)
             }
             Op::Call(f, args)
                 if Some(*f) == sf.binary_f32
@@ -1074,8 +1099,17 @@ impl Module {
             }
             Op::Cast(Cast::UiToFp, _) => true,
             Op::Call(f, args) if Some(*f) == sf.unary_f32 && args.len() == 2 => {
-                // FAbs (6), Saturate (7), Exp (21) never produce -0.0.
-                matches!(self.int_k(args[0]), Some((32, 6 | 7 | 21)))
+                // FAbs (6), Saturate (7), Exp (21) never produce -0.0;
+                // Frc (22) of finite is in [+0.0, 1.0);
+                // Sqrt (24) and Round_* (26..=29) preserve non-negativity.
+                match self.int_k(args[0]) {
+                    Some((32, 6 | 7 | 21)) => true,
+                    Some((32, 22)) => self.is_finite_f32(sf, args[1], depth - 1),
+                    Some((32, 24 | 26 | 27 | 28 | 29)) => {
+                        self.is_nonneg_f32(sf, args[1], depth - 1)
+                    }
+                    _ => false,
+                }
             }
             Op::Call(f, args)
                 if Some(*f) == sf.binary_f32
@@ -2299,6 +2333,230 @@ impl Module {
         true
     }
 
+    /// Wave 9B ([`FOLD`]): sign-of-zero-blind `v_mul_legacy_f32` guard elision.
+    ///
+    /// GFX10 `v_mul_legacy_f32` returns `+0.0` whenever either operand is `±0.0` (even
+    /// if the other is `NaN`/`±Inf`). Lowering emits `select(cond, +0.0, fmul(a, b))`.
+    /// When the `select` result only reaches sign-of-zero-blind consumers (float
+    /// arithmetic, comparisons, `FAbs`/`Saturate`/`FMax`/`FMin`/`FMad`, texture
+    /// sampling, stage outputs — never `Bitcast`, `FDiv`, `Rcp`, `Log`, `Rsqrt`,
+    /// `legacyF32ToF16`, or raw buffer stores):
+    /// - Single-operand guard `cond = oeq(x, 0.0)`: if the OTHER factor is provably
+    ///   finite, replacing `select` with `fmul(a, b)` is exact up to `±0.0` for ALL
+    ///   inputs including `NaN`/`±Inf` (kills 100% of finite-constant `K * x` guards).
+    /// - Two-operand guard `cond = or(oeq(a, 0.0), oeq(b, 0.0))`: if BOTH `a` and `b`
+    ///   are provably finite, replacing `select` with `fmul(a, b)` is exact up to `±0.0`.
+    ///
+    /// Removing the `select` lets the next `merge()` round fuse `FAdd(FMul, c)` into
+    /// hardware `dx.op.tertiary.f32(FMad)` and drop the dead `fcmp`/`or` instructions.
+    fn elide_legacy_muls(&mut self) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SozKind {
+            Absorb,
+            Propagate,
+            Sensitive,
+        }
+
+        let sf = self.simp_funcs();
+        let reached = self.reached();
+
+        let mut candidates: Vec<(u32, V)> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let Op::Select(cond, t, f) = self.insts[i as usize].op else {
+                    continue;
+                };
+                if !self.is_pos_zero_f32(t) {
+                    continue;
+                }
+                let V::Inst(mi) = f else { continue };
+                if !matches!(self.types[self.insts[mi as usize].ty.0 as usize], TypeDef::Float) {
+                    continue;
+                }
+                let Op::Bin(Bin::Mul, a, b_op) = self.insts[mi as usize].op else {
+                    continue;
+                };
+                let ok = if let Some(x) = self.match_oeq_zero(cond) {
+                    (x == a && self.is_finite_f32(&sf, b_op, 6))
+                        || (x == b_op && self.is_finite_f32(&sf, a, 6))
+                } else if let V::Inst(ci) = cond
+                    && let Op::Bin(Bin::Or, c1, c2) = self.insts[ci as usize].op
+                    && let (Some(x1), Some(x2)) = (self.match_oeq_zero(c1), self.match_oeq_zero(c2))
+                    && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
+                {
+                    self.is_finite_f32(&sf, a, 6) && self.is_finite_f32(&sf, b_op, 6)
+                } else {
+                    false
+                };
+                if ok {
+                    candidates.push((i, f));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+
+        let soz_kind = |m: &Module, idx: u32| -> SozKind {
+            let inst = &m.insts[idx as usize];
+            match &inst.op {
+                Op::Cmp(p, _, _) if *p <= pred::TRUE => SozKind::Absorb,
+                Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => SozKind::Absorb,
+                Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, _, _)
+                    if matches!(m.types[inst.ty.0 as usize], TypeDef::Float) =>
+                {
+                    SozKind::Propagate
+                }
+                Op::Select(..) | Op::Phi(_) | Op::Cast(Cast::Bitcast, _) => SozKind::Propagate,
+                Op::Call(fn_id, args) => {
+                    if Some(*fn_id) == sf.unary_f32 && args.len() == 2 {
+                        match m.int_k(args[0]) {
+                            Some((32, 6 | 7 | 12 | 21 | 22)) => SozKind::Absorb,
+                            Some((32, 13 | 24 | 26 | 27 | 28 | 29)) => SozKind::Propagate,
+                            _ => SozKind::Sensitive,
+                        }
+                    } else if Some(*fn_id) == sf.binary_f32
+                        && args.len() == 3
+                        && matches!(m.int_k(args[0]), Some((32, 35 | 36)))
+                    {
+                        SozKind::Propagate
+                    } else if Some(*fn_id) == sf.tertiary_f32
+                        && args.len() == 4
+                        && m.int_k(args[0]) == Some((32, 46))
+                    {
+                        SozKind::Propagate
+                    } else {
+                        let name = m.funcs[*fn_id as usize].name.as_str();
+                        if name.starts_with("dx.op.sample")
+                            || matches!(
+                                name,
+                                "dx.op.storeOutput.f32"
+                                    | "dx.op.storeVertexOutput.f32"
+                                    | "dx.op.storePrimitiveOutput.f32"
+                                    | "dx.op.calculateLOD"
+                            )
+                        {
+                            SozKind::Absorb
+                        } else if name.starts_with("dx.op.dot") {
+                            SozKind::Propagate
+                        } else {
+                            SozKind::Sensitive
+                        }
+                    }
+                }
+                _ => SozKind::Sensitive,
+            }
+        };
+
+        let mut soz_safe = vec![true; self.insts.len()];
+        let mut worklist: Vec<u32> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &u in blk.phis.iter().chain(&blk.body) {
+                if soz_kind(self, u) == SozKind::Sensitive {
+                    for_each_operand(&self.insts[u as usize].op, |v| {
+                        if let V::Inst(op_idx) = v
+                            && soz_safe[op_idx as usize]
+                        {
+                            soz_safe[op_idx as usize] = false;
+                            worklist.push(op_idx);
+                        }
+                    });
+                }
+            }
+        }
+        while let Some(bad) = worklist.pop() {
+            if soz_kind(self, bad) != SozKind::Propagate {
+                continue;
+            }
+            if let Op::Select(_, t, f) = self.insts[bad as usize].op {
+                for v in [t, f] {
+                    if let V::Inst(op_idx) = v
+                        && soz_safe[op_idx as usize]
+                    {
+                        soz_safe[op_idx as usize] = false;
+                        worklist.push(op_idx);
+                    }
+                }
+            } else {
+                for_each_operand(&self.insts[bad as usize].op, |v| {
+                    if let V::Inst(op_idx) = v
+                        && soz_safe[op_idx as usize]
+                    {
+                        soz_safe[op_idx as usize] = false;
+                        worklist.push(op_idx);
+                    }
+                });
+            }
+        }
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any = false;
+        for (i, mul_v) in candidates {
+            if soz_safe[i as usize] {
+                repl[i as usize] = Some(mul_v);
+                any = true;
+            }
+        }
+        if !any {
+            return false;
+        }
+
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+
+        // If any newly exposed `FMul` feeds an f32 `FAdd` (or `FSub(_, const)`),
+        // ensure `dx.op.tertiary.f32` is declared so the next `merge()` round fuses `FMad`.
+        if sf.tertiary_f32.is_none() {
+            let needs_fmad = self.blocks.iter().enumerate().any(|(b, blk)| {
+                reached[b]
+                    && blk.body.iter().any(|&i| {
+                        let inst = &self.insts[i as usize];
+                        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+                            return false;
+                        }
+                        let is_fmul = |v: V| -> bool {
+                            matches!(
+                                v,
+                                V::Inst(mi)
+                                    if matches!(self.insts[mi as usize].op, Op::Bin(Bin::Mul, _, _))
+                                        && matches!(self.types[self.insts[mi as usize].ty.0 as usize], TypeDef::Float)
+                            )
+                        };
+                        match inst.op {
+                            Op::Bin(Bin::Add, a, b_op) => is_fmul(a) || is_fmul(b_op),
+                            Op::Bin(Bin::Sub, a, b_op) => {
+                                is_fmul(a) && self.f32_k(b_op).is_some()
+                            }
+                            _ => false,
+                        }
+                    })
+            });
+            if needs_fmad {
+                let i32t = self.int(32);
+                let f32t = self.float();
+                let ter_ty = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+                self.function("dx.op.tertiary.f32", ter_ty, Some(Attr::ReadNone), false);
+            }
+        }
+        true
+    }
+
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
     /// loses the branching block's values at its joins, and so do the joins
     /// of blocks that nothing reaches any more. Returns whether a branch
@@ -2353,7 +2611,9 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    /// Removes dead instructions from reached blocks (without pruning function/table
+    /// declarations yet, so mid-pipeline passes can run cleanly and fast).
+    fn drop_dead_insts(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -2393,6 +2653,10 @@ impl Module {
                 blk.phis.clear();
             }
         }
+    }
+
+    fn drop_dead(&mut self) {
+        self.drop_dead_insts();
         self.drop_unused_functions();
         self.drop_unused_tables();
     }
@@ -3436,11 +3700,14 @@ impl Module {
             used[old - 1]
         });
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            V::Global(g) if used.get(g as usize).copied() == Some(true) => V::Global(new[g as usize]),
             v => v,
         };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, renumber);
+            }
         }
         for md in &mut self.mds {
             if let MdDef::Value(_, v) = md {
@@ -3484,13 +3751,16 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+        // Only renumber instructions still in live blocks; dead instructions in
+        // `self.insts` may hold stale function indices from an earlier pruning pass.
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, _) = &mut insts[i as usize].op
+                    && used.get(*f as usize).copied() == Some(true)
+                {
+                    *f = new[*f as usize];
+                }
             }
         }
         for md in &mut self.mds {
@@ -4615,5 +4885,115 @@ mod tests {
         assert_eq!(lshr_count, 0, "icmp ne (lshr x, 31), 0 must collapse to icmp slt x, 0");
         assert_eq!(and_count, 0, "legacyF32ToF16 & 0xFFFF must be elided via max_u32");
         assert_eq!(sel_count, 1, "smoothstep legacy_mul select must be elided (leaving only sign select)");
+    }
+
+    #[test]
+    fn wave9_sign_of_zero_blind_legacy_mul_elision_and_fmad_fusion() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_bind = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let cb_ret_f32 = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+
+        let bind_ty = m.func_ty(handle, vec![i32t, res_bind, i32t, i1t]);
+        let ann_ty = m.func_ty(handle, vec![i32t, handle, res_props]);
+        let cb_ty = m.func_ty(cb_ret_f32, vec![i32t, handle, i32t]);
+        let store_out_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        let store_uav_ty = m.func_ty(
+            void,
+            vec![i32t, handle, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+        );
+
+        let f_bind = m.function("dx.op.createHandleFromBinding", bind_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let f_cb = m.function("dx.op.cbufferLoadLegacy.f32", cb_ty, Some(Attr::ReadOnly), false);
+        let f_out = m.function("dx.op.storeOutput.f32", store_out_ty, None, false);
+        let f_uav = m.function("dx.op.rawBufferStore.i32", store_uav_ty, None, false);
+
+        let b0 = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let c13 = m.i32(13);
+        let c16 = m.i32(16);
+        let f0 = m.f32(0.0f32.to_bits());
+        let f_m2 = m.f32((-2.0f32).to_bits());
+        let f_3 = m.f32(3.0f32.to_bits());
+        let b_false = m.bool(false);
+        let undef = m.undef(i32t);
+        let col0 = m.i8(0);
+        let mask15 = m.i8(15);
+
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let op_out = m.i32(5);
+        let op_store = m.i32(140);
+        let cls_cbv = m.i8(2);
+        let cls_uav = m.i8(1);
+        let c_space = m.i32(ROOT_CBV_SPACE);
+
+        let bind_cb = m.aggregate(res_bind, &[c0, c0, c0, cls_cbv]);
+        let bind_uav = m.aggregate(res_bind, &[c1, c1, c_space, cls_uav]);
+        let props_cb = m.aggregate(res_props, &[c13, c16]);
+        let props_buf = m.aggregate(res_props, &[c11, c0]);
+
+        let h_cb_r = m.call(b0, f_bind, vec![op_bind, bind_cb, c0, b_false]);
+        let h_cb = m.call(b0, f_ann, vec![op_ann, h_cb_r, props_cb]);
+        let cb = m.call(b0, f_cb, vec![op_cb, h_cb, c0]);
+        let x = m.extract(b0, cb, 0);
+        let y = m.extract(b0, cb, 1);
+
+        let h_uav_r = m.call(b0, f_bind, vec![op_bind, bind_uav, c1, b_false]);
+        let h_uav = m.call(b0, f_ann, vec![op_ann, h_uav_r, props_buf]);
+
+        // Case 1 (SAFE): `select(oeq(x, 0.0), +0.0, x * -2.0) + 3.0` -> storeOutput.f32.
+        // Even though `x` is arbitrary (may be NaN/Inf/-0.0) and `-2.0` is negative,
+        // `storeOutput.f32` is sign-of-zero-blind -> select elided AND fused into FMad
+        // (even though `dx.op.tertiary.f32` was NOT initially declared!).
+        let m1 = m.bin(b0, Bin::Mul, x, f_m2);
+        let z1 = m.cmp(b0, pred::OEQ, x, f0);
+        let s1 = m.select(b0, z1, f0, m1);
+        let a1 = m.bin(b0, Bin::Add, s1, f_3);
+        m.call(b0, f_out, vec![op_out, c0, c0, col0, a1]);
+
+        // Case 2 (SENSITIVE): `select(oeq(y, 0.0), +0.0, y * -2.0)` -> bitcast to i32 -> store.
+        // Bitcast observes `-0.0` (0x80000000) vs `+0.0` (0x00000000) -> MUST NOT be elided!
+        let m2 = m.bin(b0, Bin::Mul, y, f_m2);
+        let z2 = m.cmp(b0, pred::OEQ, y, f0);
+        let s2 = m.select(b0, z2, f0, m2);
+        let bits = m.cast(b0, Cast::Bitcast, s2, i32t);
+        m.call(b0, f_uav, vec![op_store, h_uav, c0, undef, bits, bits, bits, bits, mask15, c4]);
+        m.terminate(b0, Term::Ret);
+
+        m.optimise(ALL);
+
+        let fmad_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(
+                    &m.insts[i as usize].op,
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.tertiary.f32" && m.int_k(args[0]) == Some((32, 46))
+                )
+            })
+            .count();
+        let sel_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(fmad_count, 1, "sign-of-zero-blind legacy_mul + fadd must elide select and auto-declare/fuse FMad");
+        assert_eq!(sel_count, 1, "bitcast-consumed legacy_mul select MUST be preserved (bit-exact ±0.0)");
     }
 }

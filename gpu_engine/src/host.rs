@@ -7548,10 +7548,24 @@ impl Host {
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
     /// had, the wait not be recorded or the list not be closed.
-    fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
+    fn sync_list(
+        &self,
+        number: u64,
+        merged_barriers: &mut crate::barriers::MergedBarriers,
+    ) -> Option<ID3D12CommandList> {
         let (lease, list) = self.small_list()?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
-        let recorded = crate::barriers::sync_on(&list).is_ok();
+        // Wave 9C: fold any pending coalesced barrier-only lists straight into the head of
+        // this sync list instead of submitting a separate barrier command list beforehand.
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+        let recorded = if let Some(ref l7) = list7 {
+            if !merged_barriers.is_empty() {
+                merged_barriers.record_and_clear(l7);
+            }
+            crate::barriers::sync_on(&list).is_ok()
+        } else {
+            crate::barriers::sync_on(&list).is_ok()
+        };
         // (A list not sent is not closed for the card's times: they are
         // not read.)
         if recorded {
@@ -11460,7 +11474,7 @@ impl Host {
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
-                && let Some(sync) = self.sync_list(this_submission)
+                && let Some(sync) = self.sync_list(this_submission, &mut merged_barriers)
             {
                 flush_merged(&mut merged_barriers, &mut lists);
                 lists.push(Some(sync));
@@ -11513,15 +11527,23 @@ impl Host {
             }
             record_stage(2, &mut prep_mark);
         }
-        flush_merged(&mut merged_barriers, &mut lists);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
+        // Wave 9C: fold any trailing coalesced barrier-only lists directly into the
+        // head of `copyback::behind` instead of flushing a separate barrier command list.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            if let Some(behind) = crate::copyback::behind(
+                self,
+                runs,
+                this_submission,
+                &mut noted.moves,
+                &mut merged_barriers,
+            ) {
                 lists.push(Some(behind));
             }
         }
+        flush_merged(&mut merged_barriers, &mut lists);
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         batch.refreshes.reuse();
