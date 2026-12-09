@@ -1308,6 +1308,26 @@ pub(crate) struct Pending {
 // SAFETY: `Pending` holds raw `ID3D12Resource*` pointers kept alive by `HostList`.
 unsafe impl Send for Pending {}
 
+/// Pure read-only `D3D12_BARRIER_ACCESS` bits (no write/common bits).
+/// A same-layout, non-discard, non-UNDEFINED texture barrier whose before and
+/// after accesses are both non-zero subsets of this mask is a pure RAR no-op.
+const ACCESS_PURE_READ: u32 =
+    0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x10000 | ACCESS_NO_ACCESS;
+
+#[inline]
+fn is_pure_read_access(access: u32) -> bool {
+    access != 0 && (access & !ACCESS_PURE_READ) == 0
+}
+
+#[inline]
+fn is_noop_readonly_texture(t: &Texture) -> bool {
+    t.layout[0] == t.layout[1]
+        && t.layout[0] != LAYOUT_UNDEFINED
+        && t.flags == 0
+        && is_pure_read_access(t.access[0])
+        && is_pure_read_access(t.access[1])
+}
+
 impl Pending {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
@@ -1334,7 +1354,11 @@ impl Pending {
     pub(crate) fn push(&mut self, kept: &[Global], buffers: &[Buffer], textures: &[Texture]) {
         self.kept.extend_from_slice(kept);
         self.buffers.extend_from_slice(buffers);
-        self.textures.extend_from_slice(textures);
+        for t in textures {
+            if !is_noop_readonly_texture(t) {
+                self.textures.push(*t);
+            }
+        }
         self.calls += 1;
     }
 
@@ -1357,7 +1381,9 @@ impl Pending {
         if self.calls > 1 {
             compact_entries(&mut self.kept, &mut self.buffers);
         }
-        record(list7, &self.kept, &self.buffers, &self.textures);
+        if !self.is_empty() {
+            record(list7, &self.kept, &self.buffers, &self.textures);
+        }
         self.clear();
     }
 
@@ -1372,7 +1398,9 @@ impl Pending {
             compact_entries(&mut self.kept, &mut self.buffers);
             self.calls = 1;
         }
-        record(list7, &self.kept, &self.buffers, &self.textures);
+        if !self.is_empty() {
+            record(list7, &self.kept, &self.buffers, &self.textures);
+        }
     }
 }
 

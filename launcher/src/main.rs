@@ -991,9 +991,15 @@ fn run_cli_if_requested(rt: &Path) -> Option<i32> {
     if let Some(pos) = args.iter().position(|a| a == "--inspect-shaders") {
         let game_dir = PathBuf::from(args.get(pos + 1).map(String::as_str).unwrap_or(""));
         let out_dir = PathBuf::from(args.get(pos + 2).map(String::as_str).unwrap_or("."));
-        let targets: Vec<String> = args[pos + 3..].iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut targets: Vec<String> = args[pos + 3..].iter().map(|s| s.to_ascii_lowercase()).collect();
+        let force_wave64 = targets.iter().any(|t| t == "--wave64");
+        targets.retain(|t| t != "--wave64");
         let _ = std::fs::create_dir_all(&out_dir);
         let _ = foxhunt_gpu::precompile::init(&rt.join("pc_storage").join("shaders"), None);
+        if force_wave64 {
+            foxhunt_shader::emit::set_host_max_wave(64);
+            println!("AUDIT_MODE wave=64 (AMD RDNA2/3/4)");
+        }
         let shaders_rpf = game_dir.join("shaders.rpf");
         match std::fs::read(&shaders_rpf) {
             Ok(data) => {

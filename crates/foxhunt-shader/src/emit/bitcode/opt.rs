@@ -1223,16 +1223,64 @@ impl Module {
                     if self.int_k(a) == Some((32, 0)) && self.known_nonzero_u32(sf, b, 6) {
                         return Some(self.bool(p == pred::NE));
                     }
+                    // Wave 7B: `icmp eq/ne (select c, k1, k2), k` -> `c` when k1/k2 distinguish `k`
+                    // (collapses RDNA2 `s_cselect_b32` + `s_cmp_lg_u32` back to the boolean predicate).
+                    let sel_cmp = if let (V::Inst(si), Some((_, k))) = (a, self.int_k(b)) {
+                        Some((si, k))
+                    } else if let (Some((_, k)), V::Inst(si)) = (self.int_k(a), b) {
+                        Some((si, k))
+                    } else {
+                        None
+                    };
+                    if let Some((si, k)) = sel_cmp
+                        && let Op::Select(c, t, f) = self.insts[si as usize].op
+                        && let (Some((_, kt)), Some((_, kf))) = (self.int_k(t), self.int_k(f))
+                    {
+                        if p == pred::EQ && kt == k && kf != k {
+                            return Some(c);
+                        }
+                        if p == pred::NE && kt != k && kf == k {
+                            return Some(c);
+                        }
+                    }
                 }
                 None
             }
-            Op::Select(c, mut t, mut f) => {
-                if let Some((_, c)) = self.int_k(c) {
-                    return Some(if c != 0 { t } else { f });
+            Op::Select(mut c, mut t, mut f) => {
+                if let Some((_, cv)) = self.int_k(c) {
+                    return Some(if cv != 0 { t } else { f });
+                }
+                let mut inner = false;
+                // Wave 7B: `select(xor(cond, true), t, f)` -> `select(cond, f, t)`,
+                // killing inverted-predicate `xor`s from RDNA2 `v_cndmask` and exposing
+                // inner-select merging on `cond`.
+                if let V::Inst(ci) = c
+                    && let Op::Bin(Bin::Xor, x, y) = self.insts[ci as usize].op
+                {
+                    if self.int_k(y) == Some((1, 1)) {
+                        c = x;
+                        std::mem::swap(&mut t, &mut f);
+                        inner = true;
+                    } else if self.int_k(x) == Some((1, 1)) {
+                        c = y;
+                        std::mem::swap(&mut t, &mut f);
+                        inner = true;
+                    }
+                }
+                // `select(x == y, x, y) == y` and `select(x != y, y, x) == x`.
+                if let V::Inst(ci) = c {
+                    match self.insts[ci as usize].op {
+                        Op::Cmp(pred::EQ, x, y) if (t == x && f == y) || (t == y && f == x) => {
+                            return Some(f);
+                        }
+                        Op::Cmp(pred::NE, x, y) if (t == x && f == y) || (t == y && f == x) => {
+                            return Some(t);
+                        }
+                        _ => {}
+                    }
                 }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
-                let mut inner = false;
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -1439,10 +1487,136 @@ impl Module {
                 None
             }
             Op::Call(f, ref args)
+                if Some(f) == sf.binary_f32
+                    && args.len() == 3
+                    && matches!(self.int_k(args[0]), Some((32, 35 | 36))) =>
+            {
+                // Wave 7A: `dx.op.binary.f32(FMax=35 | FMin=36, a, b)`
+                let is_max = self.int_k(args[0]) == Some((32, 35));
+                let (a, b) = (args[1], args[2]);
+                if a == b {
+                    return Some(a);
+                }
+                if let (Some(xa), Some(xb)) = (self.f32_k(a), self.f32_k(b)) {
+                    let r = if xa.is_nan() {
+                        xb
+                    } else if xb.is_nan() {
+                        xa
+                    } else if is_max {
+                        if xa >= xb { xa } else { xb }
+                    } else if xa <= xb {
+                        xa
+                    } else {
+                        xb
+                    };
+                    return Some(self.f32(r.to_bits()));
+                }
+                let is_saturate = |v: V| -> bool {
+                    matches!(
+                        v,
+                        V::Inst(si)
+                            if matches!(
+                                &self.insts[si as usize].op,
+                                Op::Call(uf, uargs)
+                                    if Some(*uf) == sf.unary_f32
+                                        && uargs.len() == 2
+                                        && self.int_k(uargs[0]) == Some((32, 7))
+                            )
+                    )
+                };
+                if is_max {
+                    // `FMax(0.0, Saturate(x))` -> `Saturate(x)`
+                    if self.f32_k(a) == Some(0.0) && is_saturate(b) {
+                        return Some(b);
+                    }
+                    if self.f32_k(b) == Some(0.0) && is_saturate(a) {
+                        return Some(a);
+                    }
+                    // `FMax(0.0, FMin(1.0, x))` -> `Saturate(x)` when `x` is finite (not NaN)
+                    if let Some(uf) = sf.unary_f32 {
+                        let inner = if self.f32_k(a) == Some(0.0) {
+                            Some(b)
+                        } else if self.f32_k(b) == Some(0.0) {
+                            Some(a)
+                        } else {
+                            None
+                        };
+                        if let Some(V::Inst(mi)) = inner
+                            && let Op::Call(mf, margs) = &self.insts[mi as usize].op
+                            && Some(*mf) == sf.binary_f32
+                            && margs.len() == 3
+                            && self.int_k(margs[0]) == Some((32, 36))
+                        {
+                            let x_cand = if self.f32_k(margs[1]) == Some(1.0) {
+                                Some(margs[2])
+                            } else if self.f32_k(margs[2]) == Some(1.0) {
+                                Some(margs[1])
+                            } else {
+                                None
+                            };
+                            if let Some(x) = x_cand && self.is_finite_f32(sf, x, 4) {
+                                let op_sat = self.i32(7);
+                                self.insts[i as usize].op = Op::Call(uf, vec![op_sat, x]);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                    }
+                } else {
+                    // `FMin(1.0, Saturate(x))` -> `Saturate(x)`
+                    if self.f32_k(a) == Some(1.0) && is_saturate(b) {
+                        return Some(b);
+                    }
+                    if self.f32_k(b) == Some(1.0) && is_saturate(a) {
+                        return Some(a);
+                    }
+                    // `FMin(1.0, FMax(0.0, x))` -> `Saturate(x)` (bit-exact for ALL floats incl. NaN & -0.0!)
+                    if let Some(uf) = sf.unary_f32 {
+                        let inner = if self.f32_k(a) == Some(1.0) {
+                            Some(b)
+                        } else if self.f32_k(b) == Some(1.0) {
+                            Some(a)
+                        } else {
+                            None
+                        };
+                        if let Some(V::Inst(mi)) = inner
+                            && let Op::Call(mf, margs) = &self.insts[mi as usize].op
+                            && Some(*mf) == sf.binary_f32
+                            && margs.len() == 3
+                            && self.int_k(margs[0]) == Some((32, 35))
+                        {
+                            let x_cand = if self.f32_k(margs[1]) == Some(0.0) {
+                                Some(margs[2])
+                            } else if self.f32_k(margs[2]) == Some(0.0) {
+                                Some(margs[1])
+                            } else {
+                                None
+                            };
+                            if let Some(x) = x_cand {
+                                let op_sat = self.i32(7);
+                                self.insts[i as usize].op = Op::Call(uf, vec![op_sat, x]);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Op::Call(f, ref args)
                 if Some(f) == sf.unary_f32
                     && args.len() == 2
                     && self.int_k(args[0]) == Some((32, 7)) =>
             {
+                // Wave 7A: `Saturate(Saturate(x)) == Saturate(x)`.
+                if let V::Inst(si) = args[1]
+                    && let Op::Call(uf, uargs) = &self.insts[si as usize].op
+                    && Some(*uf) == sf.unary_f32
+                    && uargs.len() == 2
+                    && self.int_k(uargs[0]) == Some((32, 7))
+                {
+                    return Some(args[1]);
+                }
                 // `Saturate(select(z, +0.0, fmul(a, b)))`: since `Saturate(-0.0) == +0.0`,
                 // if no zero*Inf/NaN is possible, drop the legacy_mul guard.
                 let V::Inst(sel) = args[1] else {
@@ -3959,5 +4133,126 @@ mod tests {
             .count();
         assert_eq!(fabs_count, 1, "bitcast+and+bitcast+FAbs should collapse into 1 FAbs");
         assert_eq!(xor_count, 0, "double sign-bit XOR should cancel completely");
+    }
+
+    #[test]
+    fn wave7_saturate_fusion_and_select_flip_work_bit_exact() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_bind = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let cb_ret_f32 = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+
+        let bind_ty = m.func_ty(handle, vec![i32t, res_bind, i32t, i1t]);
+        let ann_ty = m.func_ty(handle, vec![i32t, handle, res_props]);
+        let cb_ty = m.func_ty(cb_ret_f32, vec![i32t, handle, i32t]);
+        let un_f32_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let bin_f32_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let store_ty = m.func_ty(
+            void,
+            vec![i32t, handle, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t],
+        );
+
+        let f_bind = m.function("dx.op.createHandleFromBinding", bind_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let f_cb = m.function("dx.op.cbufferLoadLegacy.f32", cb_ty, Some(Attr::ReadOnly), false);
+        let f_un = m.function("dx.op.unary.f32", un_f32_ty, Some(Attr::ReadNone), false);
+        let f_bin = m.function("dx.op.binary.f32", bin_f32_ty, Some(Attr::ReadNone), false);
+        let f_store = m.function("dx.op.rawBufferStore.f32", store_ty, None, false);
+
+        let b0 = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let c13 = m.i32(13);
+        let c16 = m.i32(16);
+        let f0 = m.f32(0.0f32.to_bits());
+        let f1 = m.f32(1.0f32.to_bits());
+        let b_false = m.bool(false);
+        let b_true = m.bool(true);
+        let undef = m.undef(i32t);
+        let mask15 = m.i8(15);
+
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let op_fmax = m.i32(35);
+        let op_fmin = m.i32(36);
+        let op_sat = m.i32(7);
+        let op_store = m.i32(140);
+
+        let cls_cbv = m.i8(2);
+        let bind_cb = m.aggregate(res_bind, &[c0, c0, c0, cls_cbv]);
+        let c_space = m.i32(ROOT_CBV_SPACE);
+        let cls_uav = m.i8(1);
+        let bind_uav = m.aggregate(res_bind, &[c1, c1, c_space, cls_uav]);
+        let props_cb = m.aggregate(res_props, &[c13, c16]);
+        let props_buf = m.aggregate(res_props, &[c11, c0]);
+
+        let h_cb_r = m.call(b0, f_bind, vec![op_bind, bind_cb, c0, b_false]);
+        let h_cb = m.call(b0, f_ann, vec![op_ann, h_cb_r, props_cb]);
+        let cb = m.call(b0, f_cb, vec![op_cb, h_cb, c0]);
+        let x = m.extract(b0, cb, 0);
+        let y = m.extract(b0, cb, 1);
+
+        let h_uav_r = m.call(b0, f_bind, vec![op_bind, bind_uav, c1, b_false]);
+        let h_uav = m.call(b0, f_ann, vec![op_ann, h_uav_r, props_buf]);
+
+        // Wave 7A: FMin(1.0, FMax(0.0, x)) -> Saturate(x), then Saturate(Saturate(x)) -> Saturate(x)!
+        let mx = m.call(b0, f_bin, vec![op_fmax, x, f0]);
+        let mn = m.call(b0, f_bin, vec![op_fmin, f1, mx]);
+        let sat2 = m.call(b0, f_un, vec![op_sat, mn]);
+
+        // Wave 7B: select(xor(cond, true), x, y) -> select(cond, y, x) + icmp ne (select c, 1, 0), 0 -> c
+        let cond = m.cmp(b0, pred::OGT, x, y);
+        let c_i32 = m.select(b0, cond, c1, c0);
+        let cond_again = m.cmp(b0, pred::NE, c_i32, c0);
+        let inv = m.bin(b0, Bin::Xor, cond_again, b_true);
+        let picked = m.select(b0, inv, x, y);
+
+        m.call(b0, f_store, vec![op_store, h_uav, c0, undef, sat2, picked, sat2, picked, mask15, c4]);
+        m.terminate(b0, Term::Ret);
+
+        m.optimise(ALL);
+
+        let fminmax_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(
+                    &m.insts[i as usize].op,
+                    Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.binary.f32"
+                )
+            })
+            .count();
+        let sat_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(
+                    &m.insts[i as usize].op,
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.unary.f32" && m.int_k(args[0]) == Some((32, 7))
+                )
+            })
+            .count();
+        let xor_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Xor, _, _)))
+            .count();
+        assert_eq!(fminmax_count, 0, "FMin(1.0, FMax(0.0, x)) must fuse completely into Saturate(x)");
+        assert_eq!(sat_count, 1, "Saturate(FMin(1.0, FMax(0.0, x))) must collapse to 1 Saturate(x)");
+        assert_eq!(xor_count, 0, "select(xor(c, true), x, y) must flip arms and drop xor");
     }
 }

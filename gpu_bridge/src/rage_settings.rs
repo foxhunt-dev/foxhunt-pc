@@ -257,3 +257,30 @@ pub fn set_override(key: &str, val: Option<f64>) -> (bool, bool) {
         (false, is_reset)
     }
 }
+
+/// Atomically applies a batch of native RAGE `0x6F8` overrides (or `None` to
+/// restore title default) in a single `frame_settings_mgr_set` commit.
+pub fn set_overrides_batch(entries: &[(&str, Option<f64>)]) -> bool {
+    {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(EngineState::new);
+        ensure_loaded(st);
+        for &(key, val) in entries {
+            match val {
+                Some(v) => {
+                    st.overrides.insert(key.to_owned(), v);
+                }
+                None => {
+                    st.overrides.remove(key);
+                }
+            }
+            st.pending.insert(key.to_owned(), val);
+        }
+    }
+    if is_live() {
+        QUEUED.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}

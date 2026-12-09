@@ -277,6 +277,7 @@ enum Item {
     ButtonPrompts,
     Vsync,
     // Tab 1: Native RAGE 0x6F8 Engine Graphics (Live / In-Engine Frame Reset)
+    EnginePreset,
     Engine(&'static str),
     ResetEngineDefaults,
     // Actions
@@ -344,6 +345,7 @@ const TAB0_ITEMS: &[Item] = &[
 ];
 
 const TAB1_ITEMS: &[Item] = &[
+    Item::EnginePreset,
     Item::Engine("volumetrics_quality"),
     Item::Engine("rt_directional_shadows"),
     Item::Engine("rt_local_shadows"),
@@ -416,6 +418,56 @@ impl Default for MenuState {
 }
 
 static STATE: Mutex<Option<MenuState>> = Mutex::new(None);
+
+fn current_engine_preset_idx() -> Option<usize> {
+    let ov = crate::rage_settings::snapshot_overrides();
+    let eq = |k: &str, want: Option<f64>| match (ov.get(k).copied(), want) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a - b).abs() < 1e-4,
+        _ => false,
+    };
+    if ENGINE_ROWS.iter().all(|r| ov.get(r.key).is_none()) {
+        return Some(0);
+    }
+    let is_high60 = ENGINE_ROWS.iter().all(|r| {
+        let want = match r.key {
+            "volumetrics_quality" => Some(1.0),
+            "rt_local_shadows" => Some(0.0),
+            "vrs_enabled" => Some(1.0),
+            "directional_shadow_quality" => Some(2.0),
+            "shadow_soft_shadows" => Some(1.0),
+            "motion_blur" => Some(0.0),
+            _ => None,
+        };
+        eq(r.key, want)
+    });
+    if is_high60 {
+        return Some(1);
+    }
+    let is_maxfps = ENGINE_ROWS.iter().all(|r| {
+        let want = match r.key {
+            "volumetrics_quality" => Some(0.0),
+            "rt_directional_shadows" => Some(0.0),
+            "rt_local_shadows" => Some(0.0),
+            "rt_dynamic_shadows" => Some(0.0),
+            "vrs_enabled" => Some(1.0),
+            "directional_shadow_quality" => Some(1.0),
+            "shadow_soft_shadows" => Some(0.0),
+            "lighting_quality" => Some(1.0),
+            "water_quality" => Some(1.0),
+            "particle_quality" => Some(1.0),
+            "grass_lod" => Some(0.5),
+            "lod_scale" => Some(0.75),
+            "motion_blur" => Some(0.0),
+            _ => None,
+        };
+        eq(r.key, want)
+    });
+    if is_maxfps {
+        return Some(2);
+    }
+    None
+}
 
 fn mark_restart(st: &mut MenuState, what: &'static str) {
     st.needs_restart = true;
@@ -604,6 +656,67 @@ fn step_item(st: &mut MenuState, item: Item, delta: i32) {
             st.cfg.vsync = !st.cfg.vsync;
             mark_restart(st, "VSync");
         }
+        Item::EnginePreset => {
+            // 0 = Series X Ultra (Title Defaults), 1 = High 60+ (Balanced), 2 = Max Raw FPS
+            let cur_idx = current_engine_preset_idx().unwrap_or(0);
+            let next_idx = ((cur_idx as i32 + delta).rem_euclid(3)) as usize;
+            let (name, batch): (&str, Vec<(&str, Option<f64>)>) = match next_idx {
+                0 => (
+                    "Series X Ultra (Default)",
+                    ENGINE_ROWS.iter().map(|r| (r.key, None)).collect(),
+                ),
+                1 => (
+                    "High 60+ (Balanced)",
+                    ENGINE_ROWS
+                        .iter()
+                        .map(|r| {
+                            let v = match r.key {
+                                "volumetrics_quality" => Some(1.0),
+                                "rt_local_shadows" => Some(0.0),
+                                "vrs_enabled" => Some(1.0),
+                                "directional_shadow_quality" => Some(2.0),
+                                "shadow_soft_shadows" => Some(1.0),
+                                "motion_blur" => Some(0.0),
+                                _ => None,
+                            };
+                            (r.key, v)
+                        })
+                        .collect(),
+                ),
+                _ => (
+                    "Max Raw FPS (No Flicker)",
+                    ENGINE_ROWS
+                        .iter()
+                        .map(|r| {
+                            let v = match r.key {
+                                "volumetrics_quality" => Some(0.0),
+                                "rt_directional_shadows" => Some(0.0),
+                                "rt_local_shadows" => Some(0.0),
+                                "rt_dynamic_shadows" => Some(0.0),
+                                "vrs_enabled" => Some(1.0),
+                                "directional_shadow_quality" => Some(1.0),
+                                "shadow_soft_shadows" => Some(0.0),
+                                "lighting_quality" => Some(1.0),
+                                "water_quality" => Some(1.0),
+                                "particle_quality" => Some(1.0),
+                                "grass_lod" => Some(0.5),
+                                "lod_scale" => Some(0.75),
+                                "motion_blur" => Some(0.0),
+                                _ => None,
+                            };
+                            (r.key, v)
+                        })
+                        .collect(),
+                ),
+            };
+            let live = crate::rage_settings::set_overrides_batch(&batch);
+            st.status_note = if live {
+                format!("Native RAGE preset '{name}' committed live (zero restart)")
+            } else {
+                mark_restart(st, "Engine Preset");
+                format!("Native RAGE preset '{name}' saved for next start")
+            };
+        }
         Item::Engine(key) => {
             if let Some(row) = ENGINE_ROWS.iter().find(|r| r.key == key) {
                 // Index 0 = Title Default (None), 1..=choices.len() = explicit choice
@@ -637,9 +750,8 @@ fn step_item(st: &mut MenuState, item: Item, delta: i32) {
             }
         }
         Item::ResetEngineDefaults => {
-            for row in ENGINE_ROWS {
-                let _ = crate::rage_settings::set_override(row.key, None);
-            }
+            let batch: Vec<(&str, Option<f64>)> = ENGINE_ROWS.iter().map(|r| (r.key, None)).collect();
+            let _ = crate::rage_settings::set_overrides_batch(&batch);
             st.status_note = "All native RAGE engine graphics reset to Title Default (live)".to_owned();
         }
         Item::SaveAndRestart | Item::Resume => {}
@@ -836,6 +948,20 @@ fn item_display(st: &MenuState, item: Item) -> (&'static str, String, &'static s
             "RESTART",
             Tone::Later,
         ),
+        Item::EnginePreset => {
+            let lbl = match current_engine_preset_idx() {
+                Some(0) => "Series X Ultra (Default)",
+                Some(1) => "High 60+ (Balanced)",
+                Some(2) => "Max Raw FPS",
+                _ => "Custom",
+            };
+            let (tag, tone) = if crate::rage_settings::is_live() {
+                ("RESET", Tone::Now)
+            } else {
+                ("RESTART", Tone::Later)
+            };
+            ("Quick Engine Preset", lbl.to_owned(), tag, tone)
+        }
         Item::Engine(key) => {
             if let Some(row) = ENGINE_ROWS.iter().find(|r| r.key == key) {
                 let val_str = match crate::rage_settings::get_override(key) {

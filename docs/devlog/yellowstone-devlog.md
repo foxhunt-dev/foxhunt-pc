@@ -66,6 +66,22 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 15 — `2026-12-09` · DXIL Wave 7A/7B (`Saturate` Fusion + `Select` Flip), No-Op Texture Barrier Elision, Tab 2 One-Click RAGE Presets & AMD Wave64 Audit
+- **DXIL Shader Optimizer Wave 7A/7B (`crates/foxhunt-shader/src/emit/bitcode/opt.rs`):**
+  - **Wave 7A (`Saturate` Fusion & `FMin`/`FMax` Folding):** folds `FMin(1.0, FMax(0.0, x))` → native `dx.op.unary.f32(Saturate, x)` (100% bit-exact for all 32-bit floats including `NaN` and `-0.0`), `FMax(0.0, FMin(1.0, x))` → `Saturate(x)` when finite, `Saturate(Saturate(x))` / `FMax(0.0, Saturate)` / `FMin(1.0, Saturate)` collapse, plus constant & self `FMin`/`FMax` folding.
+  - **Wave 7B (`Select` & Predicate Cleanup):** rewrites `select(xor(c, true), t, f)` → `select(c, f, t)` (killing inverted-mask `xor`s from RDNA2 `v_cndmask` and exposing inner-select merging), folds `select(x == y, x, y)` → `y`, and collapses `icmp eq/ne (select c, k1, k2), k` → `c` (`s_cselect_b32` + `s_cmp_lg_u32`).
+  - **Dual NVIDIA Wave32 + AMD RDNA2/3/4 Wave64 `dxc -dumpbin` Audit (`rc=0` on both):**
+    - `776d835da5ffa646` (`CS_Gather_Classified_18`): `8,309 -> 8,288` IR lines (`-123` IR lines since Wave 4, `63,748B`, `84` fused `Saturate` ops).
+    - `6539386abadf88c7` (`PS_PropFoliageDeferredTo_GBuffer`): `2,013 -> 2,004` IR lines (`18,005B`, `8` fused `Saturate` ops).
+  - Verified **`55/55`** `foxhunt-shader` unit & live D3D12 GPU tests, **`1/1`** CTest, and full offline precompilation of all **`25,753`** retail shaders (`36/36` archives).
+- **No-Op Read-Only Texture Barrier Elision (`gpu_engine/src/barriers.rs`):**
+  - Strips pure RAR same-layout, non-discard, non-`UNDEFINED` texture barriers (`ACCESS_PURE_READ`) in `Pending::push`, eliminating unnecessary GPU pipeline stalls and allowing barrier-only lists containing only RAR no-ops to skip submission completely.
+- **Tab 2 One-Click Zero-Restart Native RAGE Engine Presets (`gpu_bridge/src/rage_settings.rs`, `pause_menu.rs`):**
+  - Added atomic `rage_settings::set_overrides_batch()` and a **Quick Engine Preset** selector at the top of Tab 2 (`F10` / `L1+R1+Options`): **Series X Ultra (Default)**, **High 60+ (Balanced)**, and **Max Raw FPS (No Flicker)** — committing all 16 native `0x6F8` fields in a single `frame_settings_mgr_set` call with zero restart.
+- **Live Vice City Verification (`2560x1440`, Full Series X Ultra, DLSS 4 Balanced, Frame Gen OFF):**
+  - Sustained **`60.6–63.6 FPS`** (`15.9–16.5 ms/frame`, shortest `10.6 ms` / `94.3 FPS`, **`0.0 ms` GPU wait**, **`0.0–0.1 ms` copies**, **`0` errors**, **`0` dropped draws**, **`0` pending PSOs**).
+  - Refreshed portable AVX2 `Yellowstone-PC-Portable.zip` & `Yellowstone-PC-RTX3090.zip` (`ZERO_GAME_FILES_AUDIT=PASS`).
+
 ### Entry 14 — `2026-12-09` · DXIL Wave 5D/6A/6B Shader Optimizer + Early Copy-Fence Signalling (`66.3 FPS` Average / `59.2 FPS` 1% Low Full Series X Ultra `1440p`, Zero FG)
 - **DXIL Shader Optimizer Wave 5D & Wave 6A/6B (`crates/foxhunt-shader/src/emit/bitcode/opt.rs`):**
   - **Wave 5D (Leading-Lane `rawBufferLoad` Trimming in `narrow_raw_loads`):** trims dead *leading* lanes (`lowest = 1..3`) on 32-bit `rawBufferLoad.{f32,i32}` by advancing the StructuredBuffer `elementOffset` or ByteAddressBuffer `byte_offset` (`+4/+8/+12`, mathematically guarded against wrap by `max_u32 <= u32::MAX - 16` + alignment clamp) and rewriting `extractvalue` lanes downward, cutting wasted 16-byte vector traffic and VGPR pressure.
