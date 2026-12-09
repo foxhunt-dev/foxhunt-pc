@@ -66,6 +66,16 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 11 — `2026-12-09` · Dual-CCD1/E-Core Background PSO Isolation & DXIL Scalar-to-Vector `rawBufferLoad` Coalescing
+- **Dual-CCD1 / E-Core Background Worker Isolation (`gpu_bridge/src/lib.rs`):**
+  - Wired `foxhunt_gpu::on_background_thread` and `foxhunt_gpu::set_background_core_count` inside `ys_gpu_set_frame_thread_mask` using the complement process affinity mask (`bg_mask = proc_mask & !fast_mask`).
+  - On dual-CCD X3D CPUs like Ryzen 9 9950X3D (`mask=0xFFFF` CCD0 96 MB 3D V-Cache for title/render threads -> `mask=0xFFFF0000` 16 logical CPUs on CCD1 for `workers=14` background PSO compilers, disk cache writers, and COM reapers), eliminates 3D V-Cache eviction and render-thread starvation during PSO compilation (`29.6 FPS / 11.7 ms SUB` -> **`53.9 FPS / 4.2 ms SUB` even mid-compile**).
+- **DXIL Scalar-to-Vector `rawBufferLoad` Coalescing (`crates/foxhunt-shader/src/emit/bitcode/opt.rs`):**
+  - Added `coalesce_raw_loads()` to merge contiguous `+4`-byte scalar `rawBufferLoad.{f32,i32}` (`mask=1`, `align=4`) calls within a basic block (respecting intervening `Effect::Writes` and strict SSA block order) into `mask=3/7/15` vector loads, allowing `drop_dead()` to strip all redundant address, shift-wrap, and `UMin` instructions.
+  - Verified on top retail shaders: heavy city foliage `6539386abadf88c7` **`73 -> 55` loads (-24.7%, `-106` IR lines)**, volumetric `776d835da5ffa646` **`263 -> 241` loads (`-110` IR lines)**, standard G-Buffer `d9fcb8a4425fc59b` **`31 -> 27` loads (-13%)**.
+- **Live Verification & A/B Results (`53/53` `foxhunt-shader` unit & GPU tests, `1/1` CTest, `25,753` retail shaders precompiled in `157.3s`, zero errors):**
+  - Dense **5,793–6,507-draw** open-world scene (1440p Series X Ultra, DLSS 4 Preset M + 20% NIS, FG OFF): **`64.9–66.2 FPS`** (`15.1–15.4 ms` median, `17.0 ms` 99th / `58.8 FPS` 1% low, `17.2 ms` worst frame over 332 frames, `62.8 FPS` at `6,507` draws, `0` dropped draws) — up from `56–60 FPS` in the same dense open-world area!
+
 ### Entry 10 — `2026-12-09` · Universal Bit-Exact DXIL Shader Optimizer (Wave-Uniform LICM, Binding Hoisting, Known-Bound `UMin` Elision & `rawBufferLoad` Mask Narrowing)
 - **Analyzed the top GPU-bound translated console shaders via `dxc -dumpbin` (`YellowstoneLauncher --inspect-shaders`):**
   - #1 heaviest shader (`compute 776d835da5ffa646`, `scattering_transmittance_system:CS_Gather_Classified_18`, `1.29–1.48 ms/frame`) executed `37` `createHandleFromHeap`, `15` `createHandleFromBinding`, and `189` `rawBufferLoad` calls inside nested volumetric raymarch loops, plus `345` `UMin` bounds clamps and `66/150` over-wide `mask=15` (`float4`) loads with dead upper lanes.

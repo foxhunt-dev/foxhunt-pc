@@ -66,9 +66,16 @@ pub extern "C" fn ys_gpu_subrender_expanded() -> u32 {
 }
 
 static FRAME_THREAD_MASK: AtomicU64 = AtomicU64::new(0);
+static BG_THREAD_MASK: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
     fn GetCurrentThread() -> isize;
+    fn GetProcessAffinityMask(
+        h_process: isize,
+        lp_process_affinity_mask: *mut usize,
+        lp_system_affinity_mask: *mut usize,
+    ) -> i32;
     fn SetThreadAffinityMask(h_thread: isize, mask: usize) -> usize;
 }
 
@@ -81,11 +88,41 @@ fn bind_frame_thread() {
     }
 }
 
+fn bind_background_thread() {
+    let m = BG_THREAD_MASK.load(Ordering::Acquire) as usize;
+    if m != 0 {
+        unsafe {
+            SetThreadAffinityMask(GetCurrentThread(), m);
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ys_gpu_set_frame_thread_mask(affinity_mask: u64) {
     FRAME_THREAD_MASK.store(affinity_mask, Ordering::Release);
     if affinity_mask != 0 {
         foxhunt_gpu::on_frame_thread(bind_frame_thread);
+        // Isolate background PSO compilers, disk cache writers, and COM reapers
+        // onto the complement cluster (e.g. CCD1 on dual-CCD X3D CPUs or E-cores
+        // on Intel hybrid CPUs) so they never evict the title's 3D V-Cache or
+        // starve render/submit threads during pipeline warmup.
+        let mut proc_mask: usize = 0;
+        let mut sys_mask: usize = 0;
+        let ok = unsafe {
+            GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask)
+        };
+        if ok != 0 {
+            let bg_mask = (proc_mask as u64) & !affinity_mask;
+            let bg_count = bg_mask.count_ones() as usize;
+            if bg_count >= 2 {
+                BG_THREAD_MASK.store(bg_mask, Ordering::Release);
+                foxhunt_gpu::set_background_core_count(bg_count);
+                foxhunt_gpu::on_background_thread(bind_background_thread);
+                log_msg(&format!(
+                    "[GPU-BRIDGE] Background worker CPU isolation: mask=0x{bg_mask:X} ({bg_count} logical CPUs off V-Cache/P-core cluster)"
+                ));
+            }
+        }
     }
 }
 

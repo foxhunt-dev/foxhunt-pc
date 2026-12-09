@@ -503,6 +503,9 @@ impl Module {
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             self.narrow_raw_loads();
         }
+        if passes & (FOLD | LOADS | DEAD) == (FOLD | LOADS | DEAD) && self.coalesce_raw_loads() {
+            self.drop_dead();
+        }
     }
 
     /// Per function: what a call of it does.
@@ -2120,6 +2123,229 @@ impl Module {
         }
     }
 
+    /// Coalesces consecutive `+4`-byte scalar `dx.op.rawBufferLoad.{f32,i32}`
+    /// (`mask=1`, `align=4`, `elementOffset=undef`) calls within a basic block
+    /// (with no intervening memory write/barrier) into vector `mask=3/7/15`
+    /// loads, rewriting merged `extractvalue ..., 0` users to lanes `1..3`.
+    /// Requires the base (`k0`) load to strictly precede merged loads in block
+    /// order so SSA dominance holds without moving any instructions.
+    fn coalesce_raw_loads(&mut self) -> bool {
+        let mut is_raw32 = Vec::with_capacity(self.funcs.len());
+        let mut bin_i32 = None;
+        for (idx, f) in self.funcs.iter().enumerate() {
+            let name = f.name.as_str();
+            is_raw32.push(name == "dx.op.rawBufferLoad.f32" || name == "dx.op.rawBufferLoad.i32");
+            if name == "dx.op.binary.i32" {
+                bin_i32 = Some(idx as u32);
+            }
+        }
+        if !is_raw32.iter().any(|&x| x) {
+            return false;
+        }
+        let reached = self.reached();
+        let effects = self.effects();
+
+        // Find loads whose ONLY uses are `Op::Extract(_, 0)`.
+        let mut has_lane0 = vec![false; self.insts.len()];
+        let mut bad_use = vec![false; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in blk.phis.iter().chain(&blk.body) {
+                match &self.insts[i as usize].op {
+                    Op::Extract(V::Inst(src), 0) => has_lane0[*src as usize] = true,
+                    Op::Extract(V::Inst(src), _) => bad_use[*src as usize] = true,
+                    op => {
+                        for_each_operand(op, |v| {
+                            if let V::Inst(src) = v {
+                                bad_use[src as usize] = true;
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
+                bad_use[src as usize] = true;
+            }
+        }
+
+        // Decompose a raw byte offset into `(clamped, shift, base, const_off)`.
+        const MAX_RAW_OFF: u32 = 2_147_483_584;
+        let parse_offset = |m: &Module, mut cur: V| -> (bool, Option<V>, Option<V>, u32) {
+            let mut clamped = false;
+            if let V::Inst(u) = cur
+                && let Op::Call(f, args) = &m.insts[u as usize].op
+                && Some(*f) == bin_i32
+                && args.len() == 3
+                && m.int_k(args[0]) == Some((32, 40))
+            {
+                if m.int_k(args[2]) == Some((32, u64::from(MAX_RAW_OFF))) {
+                    clamped = true;
+                    cur = args[1];
+                } else if m.int_k(args[1]) == Some((32, u64::from(MAX_RAW_OFF))) {
+                    clamped = true;
+                    cur = args[2];
+                }
+            }
+            let mut shift = None;
+            if let V::Inst(sel) = cur
+                && let Op::Select(V::Inst(ci), raw_off, biased) = m.insts[sel as usize].op
+                && let Op::Cmp(pred::IULT, b_cmp, s_cmp) = m.insts[ci as usize].op
+                && b_cmp == biased
+                && let V::Inst(ai) = biased
+                && let Op::Bin(Bin::Add, x, y) = m.insts[ai as usize].op
+                && ((x == raw_off && y == s_cmp) || (y == raw_off && x == s_cmp))
+            {
+                shift = Some(s_cmp);
+                cur = raw_off;
+            }
+            // Decompose `cur` into `(base, const_off)` peeling up to 2 constant adds.
+            let mut base = Some(cur);
+            let mut off = 0u32;
+            for _ in 0..2 {
+                let Some(v) = base else { break };
+                if let Some((32, k)) = m.int_k(v) {
+                    off = off.wrapping_add(k as u32);
+                    base = None;
+                    break;
+                }
+                if let V::Inst(ai) = v
+                    && let Op::Bin(Bin::Add, x, y) = m.insts[ai as usize].op
+                {
+                    if let Some((32, k)) = m.int_k(y) {
+                        off = off.wrapping_add(k as u32);
+                        base = Some(x);
+                        continue;
+                    }
+                    if let Some((32, k)) = m.int_k(x) {
+                        off = off.wrapping_add(k as u32);
+                        base = Some(y);
+                        continue;
+                    }
+                }
+                break;
+            }
+            (clamped, shift, base, off)
+        };
+
+        type GroupKey = (u32, V, bool, Option<V>, Option<V>);
+        let mut widen: Vec<(u32, u8)> = Vec::new();
+        let mut merge_map: Vec<Option<(u32, u32)>> = vec![None; self.insts.len()];
+
+        let flush_segment = |keys: &mut Vec<GroupKey>,
+                             groups: &mut FxHashMap<GroupKey, Vec<(u32, usize, u32)>>,
+                             widen: &mut Vec<(u32, u8)>,
+                             merge_map: &mut [Option<(u32, u32)>]| {
+            for key in keys.drain(..) {
+                let Some(mut entries) = groups.remove(&key) else {
+                    continue;
+                };
+                if entries.len() < 2 {
+                    continue;
+                }
+                entries.sort_unstable_by_key(|&(off, pos, _)| (off, pos));
+                entries.dedup_by_key(|e| e.0);
+                let is_const_base = key.4.is_none();
+                let mut i = 0;
+                while i < entries.len() {
+                    let (k0, pos0, id0) = entries[i];
+                    let mut run = 1usize;
+                    while run < 4 && i + run < entries.len() {
+                        let Some(want_k) = k0.checked_add(4 * (run as u32)) else {
+                            break;
+                        };
+                        if is_const_base && want_k > MAX_RAW_OFF {
+                            break;
+                        }
+                        let (kj, posj, _) = entries[i + run];
+                        if kj != want_k || posj <= pos0 {
+                            break;
+                        }
+                        run += 1;
+                    }
+                    if run >= 2 {
+                        let new_mask = (1u8 << run) - 1;
+                        widen.push((id0, new_mask));
+                        for j in 1..run {
+                            merge_map[entries[i + j].2 as usize] = Some((id0, j as u32));
+                        }
+                    }
+                    i += run;
+                }
+            }
+            groups.clear();
+        };
+
+        let mut keys: Vec<GroupKey> = Vec::new();
+        let mut groups: FxHashMap<GroupKey, Vec<(u32, usize, u32)>> = FxHashMap::default();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for (pos, &i) in blk.body.iter().enumerate() {
+                if self.class(&effects, i) == Effect::Writes {
+                    flush_segment(&mut keys, &mut groups, &mut widen, &mut merge_map);
+                    continue;
+                }
+                if !has_lane0[i as usize] || bad_use[i as usize] {
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if !is_raw32[*f as usize] || args.len() != 6 {
+                    continue;
+                }
+                if self.int_k(args[0]) != Some((32, 139))
+                    || self.int_k(args[4]) != Some((8, 1))
+                    || self.int_k(args[5]) != Some((32, 4))
+                {
+                    continue;
+                }
+                if !matches!(args[3], V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
+                {
+                    continue;
+                }
+                let (clamped, shift, base, off) = parse_offset(self, args[2]);
+                let key: GroupKey = (*f, args[1], clamped, shift, base);
+                match groups.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        e.get_mut().push((off, pos, i));
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        keys.push(key);
+                        e.insert(vec![(off, pos, i)]);
+                    }
+                }
+            }
+            flush_segment(&mut keys, &mut groups, &mut widen, &mut merge_map);
+        }
+
+        if widen.is_empty() {
+            return false;
+        }
+        for (id0, new_mask) in widen {
+            let k = self.i8(new_mask);
+            if let Op::Call(_, ref mut args) = self.insts[id0 as usize].op {
+                args[4] = k;
+            }
+        }
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if let Op::Extract(V::Inst(src), 0) = self.insts[i as usize].op
+                    && let Some((id0, lane)) = merge_map[src as usize]
+                {
+                    self.insts[i as usize].op = Op::Extract(V::Inst(id0), lane);
+                }
+            }
+        }
+        true
+    }
+
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
@@ -2863,5 +3089,124 @@ mod tests {
             })
             .collect();
         assert_eq!(load_masks, vec![1], "expected rawBufferLoad mask narrowed from 15 to 1");
+    }
+
+    #[test]
+    fn coalesce_raw_loads_merges_contiguous_shifted_scalars_and_respects_stores() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+
+        let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(f_bind_ty);
+        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_cb_ty = m.func_ty(cbuf_ret, vec![i32t, handle_ty, i32t]);
+        m.ptr(f_cb_ty);
+        let f_cb = m.function("dx.op.cbufferLoadLegacy.i32", f_cb_ty, Some(Attr::ReadOnly), false);
+        let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_store_ty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t]);
+        m.ptr(f_store_ty);
+        let f_store = m.function("dx.op.rawBufferStore.f32", f_store_ty, Some(Attr::NoUnwind), false);
+        let f_bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(f_bin_ty);
+        let f_bin = m.function("dx.op.binary.i32", f_bin_ty, Some(Attr::ReadNone), false);
+
+        let b0 = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let c13 = m.i32(13);
+        let c16 = m.i32(16);
+        let c_max = m.i32(2_147_483_584);
+        let b_false = m.bool(false);
+        let undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let mask15 = m.i8(15);
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let op_umin = m.i32(40);
+        let op_load = m.i32(139);
+        let op_store = m.i32(140);
+
+        let space = m.i32(ROOT_CBV_SPACE);
+        let srv_cls = m.i8(0);
+        let uav_cls = m.i8(1);
+        let cbv_cls = m.i8(2);
+        let bind_cb = m.aggregate(bind_ty, &[c0, c0, c0, cbv_cls]);
+        let bind_srv = m.aggregate(bind_ty, &[c0, c0, space, srv_cls]);
+        let bind_uav = m.aggregate(bind_ty, &[c1, c1, space, uav_cls]);
+        let props_cb = m.aggregate(props_ty, &[c13, c16]);
+        let props_buf = m.aggregate(props_ty, &[c11, c0]);
+
+        let h_cb_r = m.call(b0, f_bind, vec![op_bind, bind_cb, c0, b_false]);
+        let h_cb = m.call(b0, f_ann, vec![op_ann, h_cb_r, props_cb]);
+        let cb = m.call(b0, f_cb, vec![op_cb, h_cb, c0]);
+        let base = m.extract(b0, cb, 0);
+        let shift = m.extract(b0, cb, 1);
+
+        let h_srv_r = m.call(b0, f_bind, vec![op_bind, bind_srv, c0, b_false]);
+        let h_srv = m.call(b0, f_ann, vec![op_ann, h_srv_r, props_buf]);
+        let h_uav_r = m.call(b0, f_bind, vec![op_bind, bind_uav, c1, b_false]);
+        let h_uav = m.call(b0, f_ann, vec![op_ann, h_uav_r, props_buf]);
+
+        // 4 contiguous shifted+UMin scalar loads -> must coalesce into ONE mask=15 load!
+        let mut vals = Vec::new();
+        for k in [0u32, 4, 8, 12] {
+            let ck = m.i32(k);
+            let raw = m.bin(b0, Bin::Add, base, ck);
+            let biased = m.bin(b0, Bin::Add, raw, shift);
+            let wrap = m.cmp(b0, pred::IULT, biased, shift);
+            let sel = m.select(b0, wrap, raw, biased);
+            let cl = m.call(b0, f_bin, vec![op_umin, sel, c_max]);
+            let ld = m.call(b0, f_load, vec![op_load, h_srv, cl, undef, mask1, c4]);
+            vals.push(m.extract(b0, ld, 0));
+        }
+        m.call(b0, f_store, vec![op_store, h_uav, c0, undef, vals[0], vals[1], vals[2], vals[3], mask15, c4]);
+        // Load at +16 AFTER the store must NOT coalesce across the store!
+        let ck16 = m.i32(16);
+        let raw16 = m.bin(b0, Bin::Add, base, ck16);
+        let biased16 = m.bin(b0, Bin::Add, raw16, shift);
+        let wrap16 = m.cmp(b0, pred::IULT, biased16, shift);
+        let sel16 = m.select(b0, wrap16, raw16, biased16);
+        let cl16 = m.call(b0, f_bin, vec![op_umin, sel16, c_max]);
+        let ld16 = m.call(b0, f_load, vec![op_load, h_srv, cl16, undef, mask1, c4]);
+        let v16 = m.extract(b0, ld16, 0);
+        m.call(b0, f_store, vec![op_store, h_uav, c16, undef, v16, v16, v16, v16, mask15, c4]);
+        m.terminate(b0, Term::Ret);
+
+        m.optimise(ALL);
+
+        let masks: Vec<u64> = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter_map(|&i| {
+                let Op::Call(f, args) = &m.insts[i as usize].op else { return None };
+                (m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32")
+                    .then(|| m.int_k(args[4]).map(|k| k.1))
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(masks, vec![15, 1], "expected 4 contiguous loads -> 1 mask=15 and post-store load -> mask=1");
     }
 }
