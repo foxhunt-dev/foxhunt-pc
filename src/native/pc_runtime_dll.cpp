@@ -920,34 +920,28 @@ static void ensure_gpu_bridge_initialized() {
         pc_dstorage_set_mips_hooks(
             &ys_gpu_mips_destination,
             &ys_gpu_mips_landed);
-        // Portable shader cache path: prefer env FOXHUNT_SHADER_CACHE, then local D:\yellowstone\foxhunt_cache_v2
-        // if present on dev machine, else portable `<dll_dir>\pc_storage\shaders`.
+        // Portable shader cache path: prefer env FOXHUNT_SHADER_CACHE,
+        // else portable `<dll_dir>\pc_storage\shaders`.
         std::string shader_cache_str;
         char env_cache[MAX_PATH] = {};
         if (GetEnvironmentVariableA("FOXHUNT_SHADER_CACHE", env_cache, sizeof(env_cache)) > 0 && env_cache[0] != '\0') {
             shader_cache_str = env_cache;
             boot_logf("[GPU-BRIDGE] Using FOXHUNT_SHADER_CACHE: %s", shader_cache_str.c_str());
         } else {
-            const DWORD v2_attrs = GetFileAttributesA("D:\\yellowstone\\foxhunt_cache_v2\\shaders");
-            if (v2_attrs != INVALID_FILE_ATTRIBUTES && (v2_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                shader_cache_str = "D:\\yellowstone\\foxhunt_cache_v2\\shaders";
-                boot_logf("[GPU-BRIDGE] Using full pre-compiled shader/PSO cache: D:\\yellowstone\\foxhunt_cache_v2");
-            } else {
-                char dll_path[MAX_PATH] = {};
-                HMODULE self_mod = nullptr;
-                GetModuleHandleExA(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    reinterpret_cast<LPCSTR>(&ensure_gpu_bridge_initialized),
-                    &self_mod);
-                const DWORD n = GetModuleFileNameA(self_mod, dll_path, MAX_PATH);
-                std::string dir = (n > 0) ? std::string(dll_path, n) : std::string();
-                const size_t slash = dir.find_last_of("\\/");
-                if (slash != std::string::npos) dir.resize(slash + 1);
-                shader_cache_str = dir + "pc_storage\\shaders";
-                CreateDirectoryA((dir + "pc_storage").c_str(), nullptr);
-                CreateDirectoryA(shader_cache_str.c_str(), nullptr);
-                boot_logf("[GPU-BRIDGE] Using portable shader/PSO cache: %s", shader_cache_str.c_str());
-            }
+            char dll_path[MAX_PATH] = {};
+            HMODULE self_mod = nullptr;
+            GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(&ensure_gpu_bridge_initialized),
+                &self_mod);
+            const DWORD n = GetModuleFileNameA(self_mod, dll_path, MAX_PATH);
+            std::string dir = (n > 0) ? std::string(dll_path, n) : std::string();
+            const size_t slash = dir.find_last_of("\\/");
+            if (slash != std::string::npos) dir.resize(slash + 1);
+            shader_cache_str = dir + "pc_storage\\shaders";
+            CreateDirectoryA((dir + "pc_storage").c_str(), nullptr);
+            CreateDirectoryA(shader_cache_str.c_str(), nullptr);
+            boot_logf("[GPU-BRIDGE] Using portable shader/PSO cache: %s", shader_cache_str.c_str());
         }
         const char* shader_cache = shader_cache_str.c_str();
         ys_gpu_bridge_init(

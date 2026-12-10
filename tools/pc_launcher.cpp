@@ -1,5 +1,5 @@
 // Yellowstone Native PC Preflight & Boot-Diagnostics Launcher
-// Strictly read-only on the user's retail asset directory (`D:\GTA6\GTA6`).
+// Strictly read-only on the user's retail asset directory.
 
 #include "yellowstone_pc_audio.h"
 #include "yellowstone_pc_renderer.h"
@@ -21,9 +21,27 @@ namespace fs = std::filesystem;
 
 namespace {
 
+std::string default_out_dir() {
+    char buf[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        return fs::path(std::string(buf, n)).parent_path().string();
+    }
+    return ".";
+}
+
+std::string default_assets_dir() {
+    char buf[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableA("YS_GAME_DIR", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        return std::string(buf, n);
+    }
+    return ".";
+}
+
 struct LauncherOpts {
-    std::string assets_dir = R"(D:\GTA6\GTA6)";
-    std::string out_dir    = R"(D:\yellowstone\recomp\out)";
+    std::string assets_dir = default_assets_dir();
+    std::string out_dir    = default_out_dir();
     bool        do_rebuild = false;
     bool        do_launch  = false;
     uint32_t    timeout_ms = 0; // 0 = wait indefinitely when launching

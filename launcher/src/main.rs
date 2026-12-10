@@ -250,8 +250,11 @@ impl YellowstoneApp {
                 cfg.apply_preset(GpuPreset::Rtx3090);
             }
         }
-        if cfg.game_dir.is_empty() && Path::new(r"D:\GTA6\GTA6\game_scarlett_master.exe").is_file() {
-            cfg.game_dir = r"D:\GTA6\GTA6".to_owned();
+        if cfg.game_dir.is_empty()
+            && let Ok(env_dir) = std::env::var("YS_GAME_DIR")
+            && Path::new(&env_dir).join("game_scarlett_master.exe").is_file()
+        {
+            cfg.game_dir = env_dir;
         }
 
         let shaders_dir = runtime_dir.join("pc_storage").join("shaders");
@@ -907,8 +910,11 @@ fn run_cli_if_requested(rt: &Path) -> Option<i32> {
         std::thread::sleep(Duration::from_millis(400));
 
         let (mut cfg, _) = LauncherConfig::load(rt);
-        if cfg.game_dir.is_empty() && Path::new(r"D:\GTA6\GTA6\game_scarlett_master.exe").is_file() {
-            cfg.game_dir = r"D:\GTA6\GTA6".to_owned();
+        if cfg.game_dir.is_empty()
+            && let Ok(env_dir) = std::env::var("YS_GAME_DIR")
+            && Path::new(&env_dir).join("game_scarlett_master.exe").is_file()
+        {
+            cfg.game_dir = env_dir;
         }
         match cfg.build_launch_command(rt) {
             Ok(mut cmd) => match cmd.spawn() {

@@ -1,6 +1,7 @@
 #include "yellowstone_recomp.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -185,7 +186,16 @@ int cmd_rewrite(const char* in_exe, const char* out_exe) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* default_exe = R"(D:\GTA6\GTA6\game_scarlett_master.exe)";
+    std::string default_exe_str = "game_scarlett_master.exe";
+    char* env_dir = nullptr;
+    size_t env_len = 0;
+    if (_dupenv_s(&env_dir, &env_len, "YS_GAME_DIR") == 0 && env_dir != nullptr) {
+        if (env_dir[0] != '\0') {
+            default_exe_str = std::string(env_dir) + "\\game_scarlett_master.exe";
+        }
+        std::free(env_dir);
+    }
+    const char* default_exe = default_exe_str.c_str();
     if (argc >= 2 && std::strcmp(argv[1], "--imports") == 0) {
         const char* exe = (argc >= 3) ? argv[2] : default_exe;
         const char* out = (argc >= 4) ? argv[3] : "";
@@ -193,7 +203,7 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--rewrite") == 0 || std::strcmp(argv[1], "--port-pc") == 0)) {
         const char* in_exe = (argc >= 3) ? argv[2] : default_exe;
-        const char* out_exe = (argc >= 4) ? argv[3] : R"(D:\yellowstone\recomp\out\game_pc_native.exe)";
+        const char* out_exe = (argc >= 4) ? argv[3] : "game_pc_native.exe";
         return cmd_rewrite(in_exe, out_exe);
     }
     if (argc >= 4 && std::strcmp(argv[1], "--rebind-dll") == 0) {

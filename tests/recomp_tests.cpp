@@ -759,25 +759,54 @@ void test_rage_pc_hooks_and_config() {
     CHECK(ini_cfg.vram_cap_bytes == 0u);
     CHECK(ini_cfg.texture_drop == 0u);
 
-    // 2. Verify PcHookDispatcher discovers all 89 .recomp slots directly from real out/game_pc_native.exe!
-    HMODULE mapped = LoadLibraryExA(
-        R"(D:\yellowstone\recomp\out\game_pc_native.exe)",
-        nullptr,
-        LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-    CHECK(mapped != nullptr);
-    if (mapped) {
-        auto* clean_base = reinterpret_cast<HMODULE>(reinterpret_cast<uintptr_t>(mapped) & ~uintptr_t{3});
-        PcHookDispatcher real_disp;
-        CHECK(real_disp.discover_from_module(clean_base));
-        CHECK(real_disp.discovered_slot_count() == rage::scarlett::kKnownDetourCount);
-        CHECK(real_disp.header().version == 2u);
-        CHECK(real_disp.header().rebound_descriptors == 8u);
-        std::printf("[pc-hooks] Real game_pc_native.exe .recomp discovered: %zu/%zu RAGE slots (v%u, %u PC rebound)\n",
-                    real_disp.discovered_slot_count(),
-                    rage::scarlett::kKnownDetourCount,
-                    real_disp.header().version,
-                    real_disp.header().rebound_descriptors);
-        FreeLibrary(mapped);
+    // 2. Verify PcHookDispatcher discovers all 89 .recomp slots when a local rewritten
+    //    game_pc_native.exe is available (via YS_NATIVE_EXE or <repo>/out/game_pc_native.exe).
+    std::string native_exe_path;
+    {
+        char env_buf[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("YS_NATIVE_EXE", env_buf, MAX_PATH) > 0 && env_buf[0] != '\0') {
+            native_exe_path = env_buf;
+        } else {
+            char self_buf[MAX_PATH] = {};
+            const DWORD n = GetModuleFileNameA(nullptr, self_buf, MAX_PATH);
+            std::string dir = (n > 0) ? std::string(self_buf, n) : std::string();
+            const size_t slash = dir.find_last_of("\\/");
+            if (slash != std::string::npos) dir.resize(slash + 1);
+            const std::string candidates[] = {
+                dir + "..\\out\\game_pc_native.exe",
+                dir + "..\\..\\out\\game_pc_native.exe",
+                dir + "game_pc_native.exe",
+            };
+            for (const auto& c : candidates) {
+                if (GetFileAttributesA(c.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    native_exe_path = c;
+                    break;
+                }
+            }
+        }
+    }
+    if (!native_exe_path.empty()) {
+        HMODULE mapped = LoadLibraryExA(
+            native_exe_path.c_str(),
+            nullptr,
+            LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        CHECK(mapped != nullptr);
+        if (mapped) {
+            auto* clean_base = reinterpret_cast<HMODULE>(reinterpret_cast<uintptr_t>(mapped) & ~uintptr_t{3});
+            PcHookDispatcher real_disp;
+            CHECK(real_disp.discover_from_module(clean_base));
+            CHECK(real_disp.discovered_slot_count() == rage::scarlett::kKnownDetourCount);
+            CHECK(real_disp.header().version == 2u);
+            CHECK(real_disp.header().rebound_descriptors == 8u);
+            std::printf("[pc-hooks] Real game_pc_native.exe .recomp discovered: %zu/%zu RAGE slots (v%u, %u PC rebound)\n",
+                        real_disp.discovered_slot_count(),
+                        rage::scarlett::kKnownDetourCount,
+                        real_disp.header().version,
+                        real_disp.header().rebound_descriptors);
+            FreeLibrary(mapped);
+        }
+    } else {
+        std::printf("[pc-hooks] Skipping optional live game_pc_native.exe check (no local rewritten binary present)\n");
     }
 
     // 3. Install all 12 RAGE PC hooks on live x86-64 stubs + trampolines and execute them on the CPU!
@@ -1026,7 +1055,13 @@ void test_pc_wasapi_audio() {
 }
 
 void test_native_pc_boot_subsystems() {
-    HMODULE mod = LoadLibraryA(R"(D:\yellowstone\recomp\build\yellowstone_pc.dll)");
+    char self_buf[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, self_buf, MAX_PATH);
+    std::string dir = (n > 0) ? std::string(self_buf, n) : std::string();
+    const size_t slash = dir.find_last_of("\\/");
+    if (slash != std::string::npos) dir.resize(slash + 1);
+    const std::string dll_path = dir + "yellowstone_pc.dll";
+    HMODULE mod = LoadLibraryA(dll_path.c_str());
     CHECK(mod != nullptr);
     if (!mod) return;
 

@@ -18,9 +18,17 @@ $root = Split-Path -Parent $PSScriptRoot
 $cpuFlag = if ($NativeCpu) { "native" } else { "x86-64-v3" }
 Write-Host "[BUILD] target-cpu=$cpuFlag (root=$root)"
 
-$vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-if (-not (Test-Path $vcvars)) {
-    $vcvars = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+$vcvars = $null
+if (Test-Path $vswhere) {
+    $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+    if ($vsInstall) {
+        $cand = Join-Path $vsInstall "VC\Auxiliary\Build\vcvars64.bat"
+        if (Test-Path $cand) { $vcvars = $cand }
+    }
+}
+if (-not $vcvars) {
+    throw "Could not locate Visual Studio C++ x64 build tools (vcvars64.bat) via vswhere."
 }
 
 $testCmd = if ($SkipTests) {

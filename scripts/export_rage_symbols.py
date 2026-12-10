@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 r"""
 Extract the complete verified RAGE Scarlett (1.0.2.1) symbol, global, patch,
-and render-phase catalog from D:\yellowstone\foxhunt\crates\foxhunt-game\src\hooks.rs
-into:
-  - D:\yellowstone\recomp\symbols\rage_scarlett_1.0.2.1.json
-  - D:\yellowstone\recomp\include\rage_scarlett_abi.h
+and render-phase catalog from crates/foxhunt-game/src/hooks.rs into:
+  - symbols/rage_scarlett_1.0.2.1.json
+  - include/rage_scarlett_abi.h
 
-Never touches D:\GTA6\GTA6 (strictly read-only).
+Never touches any retail game directory (strictly read-only).
 """
 from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
-HOOKS_RS = Path(r"D:\yellowstone\foxhunt\crates\foxhunt-game\src\hooks.rs")
-OUT_ROOT = Path(r"D:\yellowstone\recomp")
+OUT_ROOT = Path(__file__).resolve().parent.parent
+HOOKS_RS = Path(sys.argv[1]) if len(sys.argv) > 1 else (OUT_ROOT / "crates" / "foxhunt-game" / "src" / "hooks.rs")
 OUT_JSON = OUT_ROOT / "symbols" / "rage_scarlett_1.0.2.1.json"
 OUT_HDR = OUT_ROOT / "include" / "rage_scarlett_abi.h"
 

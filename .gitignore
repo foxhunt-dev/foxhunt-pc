@@ -11,9 +11,8 @@
 pc_storage/
 *.log
 *.dmp
-*.dat
 
-# STRICT: Never commit game files, retail binaries, compiled DLLs/EXEs, or shaders
+# Compiled binaries & build intermediates
 *.exe
 *.dll
 *.lib
@@ -23,25 +22,30 @@ pc_storage/
 *.obj
 *.o
 *.a
+
+# STRICT: Never commit copyrighted retail game archives or assets
 *.rpf
 *.pak
-*.dxil
-*.cso
-*.fxc
-*.bin
+*.bik
+*.bk2
+*.awc
+*.yft
+*.ytd
+*.ydr
+*.ymap
+*.ytyp
+*.ymf
+*.ybn
+*.ydd
+*.ydt
+*.ypt
 
-# Third-party / redistributable runtime folders (staged only in local/dist builds)
-D3D12/
-dlss/
-shader-replace/
-
-# Test recordings & screenshots
-*.mp4
-*.mkv
-*.avi
-*.png
-*.jpg
-*.bmp
+# Third-party redistributable runtime folders (staged only in local/dist builds)
+/D3D12/
+/dlss/
+/fsr/
+/sdk/
+/shader-replace/
 
 # Local user config & private credentials
 yellowstone_launcher.json

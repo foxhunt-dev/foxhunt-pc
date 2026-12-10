@@ -2386,8 +2386,8 @@ HANDLE WINAPI hook_CreateFileW(
     LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags, HANDLE tmpl) {
     const std::wstring mapped = needs_path_translate_w(name) ? pc_platform_translate_path_w(name) : std::wstring();
     LPCWSTR eff = mapped.empty() ? name : mapped.c_str();
-    // Enforce strictly read-only protection on D:\GTA6\GTA6!
-    if (!mapped.empty() && mapped.rfind(L"D:\\GTA6\\GTA6", 0) == 0) {
+    // Enforce strictly read-only protection on the retail game package drive (`G:\`)!
+    if (name && (name[0] == L'G' || name[0] == L'g') && name[1] == L':') {
         access &= ~(GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE);
     }
     return g_orig_cf_w ? g_orig_cf_w(eff, access, share, sa, disp, flags, tmpl)
@@ -3657,10 +3657,13 @@ std::wstring pc_platform_translate_path_w(const wchar_t* path) {
         const wchar_t drive = static_cast<wchar_t>(towupper(s[0]));
         const std::wstring rest = (s.size() >= 3 && (s[2] == L'\\' || s[2] == L'/')) ? s.substr(3) : s.substr(2);
         if (drive == L'G') {
-            // Game package drive -> strictly read-only retail root (current working directory / D:\GTA6\GTA6)
-            wchar_t cwd[MAX_PATH] = {};
-            const DWORD n = GetCurrentDirectoryW(MAX_PATH, cwd);
-            std::wstring root = (n > 0) ? std::wstring(cwd) : std::wstring(L"D:\\GTA6\\GTA6");
+            // Game package drive -> strictly read-only retail root (YS_GAME_DIR or current working directory)
+            wchar_t root_buf[MAX_PATH] = {};
+            DWORD n = GetEnvironmentVariableW(L"YS_GAME_DIR", root_buf, MAX_PATH);
+            if (n == 0 || n >= MAX_PATH) {
+                n = GetCurrentDirectoryW(MAX_PATH, root_buf);
+            }
+            std::wstring root = (n > 0 && n < MAX_PATH) ? std::wstring(root_buf, n) : std::wstring(L".");
             if (!root.empty() && root.back() != L'\\') root.push_back(L'\\');
             return root + rest;
         }

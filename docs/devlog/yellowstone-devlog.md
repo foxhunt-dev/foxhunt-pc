@@ -398,8 +398,8 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 ### Entry 07 — `2026-12-09` · DLSS 4 Preset M + Agility SDK `1.620.2` PE Exports Fix, Native Desktop Launcher, Offline Shader Precompiler & RTX 3090 Portable Edition
 - **Root-caused & fixed blurry gameplay (DLSS 4 refusal `0xBAD00002` under `ID3D12DeviceFactory`):**
   - When `host.rs` created an isolated `ID3D12DeviceFactory` device for Agility SDK `1.620.2`, NVIDIA `_nvngx.dll` refused init (`0xBAD00002`), causing silent fallback to RAGE's blurry console TAA2 upscaler with `sharpen=0.00`.
-  - Updated [rage_pe_rewriter.cpp](file:///D:/yellowstone/recomp/src/rage_pe_rewriter.cpp) to emit a sorted PE32+ Export Directory (`D3D12SDKPath = ".\\D3D12\\"`, `D3D12SDKVersion = 620`, preserving `__XMemAllocationHooks__`) + a 12-byte `IMAGE_REL_BASED_DIR64` `.reloc` entry for ASLR directly into `game_pc_native.exe`'s `.recomp` section.
-  - Updated [host.rs](file:///D:/yellowstone/recomp/gpu_engine/src/host.rs) to use standard process-global `D3D12CreateDevice` whenever the host PE exports `D3D12SDKVersion` -> verified **simultaneously active**: **`ID3D12Device15=true`**, **`D3D12_OPTIONS22=true`**, **`D3D12_OPTIONS16` (`gpu_upload_heap=true`)**, **`DLSS 4 Preset M` (`1712x960 -> 2560x1440`)**, and **linear HDR NIS Sharpening (`20%` default)**.
+  - Updated `src/rage_pe_rewriter.cpp` to emit a sorted PE32+ Export Directory (`D3D12SDKPath = ".\\D3D12\\"`, `D3D12SDKVersion = 620`, preserving `__XMemAllocationHooks__`) + a 12-byte `IMAGE_REL_BASED_DIR64` `.reloc` entry for ASLR directly into `game_pc_native.exe`'s `.recomp` section.
+  - Updated `gpu_engine/src/host.rs` to use standard process-global `D3D12CreateDevice` whenever the host PE exports `D3D12SDKVersion` -> verified **simultaneously active**: **`ID3D12Device15=true`**, **`D3D12_OPTIONS22=true`**, **`D3D12_OPTIONS16` (`gpu_upload_heap=true`)**, **`DLSS 4 Preset M` (`1712x960 -> 2560x1440`)**, and **linear HDR NIS Sharpening (`20%` default)**.
 - **Long-session stability hardening (`shadow.rs`, `host.rs`):**
   - Restricted Change 7's `shadow::existing_exclusive` targeted `D3D12_BUFFER_BARRIER` lowering strictly to committed non-sparse `Shadow::owned` buffers (excluding multi-slot sparse `pieces` reserved buffers).
   - Enabled lightweight hardware **DRED page-fault + auto-breadcrumb reporting** by default (`markers=false`, zero per-draw `SetMarker` overhead) so any future GPU fault logs exact faulting VA, allocation name, and command op.
@@ -438,7 +438,7 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 - **Verified Series X + Ultra frametimes at 1440p:** `63.0–63.3 FPS` raw (DLSS Quality, FG OFF), `15.8 ms` median, `17.7 ms` 95th, `18.7 ms` 99th, **`19.4 ms` longest frame** over 320 settled frames (`1.2 ms` median delta, `8.1 GB` VRAM, `10.0 GB` RAM).
 
 ### Entry 03 — `2026-12-08` · Vendored `gpu_engine` Deep Optimization Pass (+21.5% Raw 1440p FPS, No Frame Gen)
-- Vendored `gpu_engine` directly into `D:\yellowstone\recomp\gpu_engine` and built with Zen 5 native Fat-LTO (`-C target-cpu=native`, `lto = "fat"`, `codegen-units = 1`).
+- Vendored `gpu_engine` directly into `gpu_engine/` and built with Zen 5 native Fat-LTO (`-C target-cpu=native`, `lto = "fat"`, `codegen-units = 1`).
 - **Key changes:**
   - Replaced `List::state` & `List::uploads` `Mutex`es with `UnsafeCell` (~250,000 SRWLOCK ops/frame eliminated across 8 recording threads) + stack `[Barrier; 16]` fast-path + lock-free `HAS_WAITED`.
   - Replaced `Root::Constants(Vec<u32>)` with inline `SmallConsts` (11,000+ heap allocs/frame eliminated) + per-list batched `local_drawn`/`local_dispatched` atomics.
@@ -455,4 +455,4 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 - A/B verified 8-thread subrender expansion (`5 -> 8` recording threads, async compute off) delivers **+31% raw FPS** over 5 threads + async compute (`56.7` vs `43.4 FPS`).
 
 ### Entry 01 — `2026-12-08` · Unified Native PC Port Bring-Up (`game_pc_native.exe` + `yellowstone_pc.dll`)
-- Eliminated separate console shim DLLs in favor of a single statically-linked `yellowstone_pc.dll` (C++20 platform/hooks + Rust GPU bridge) running unmodified read-only `D:\GTA6\GTA6` assets directly into live Vice City gameplay with `0` dropped draws.
+- Eliminated separate console shim DLLs in favor of a single statically-linked `yellowstone_pc.dll` (C++20 platform/hooks + Rust GPU bridge) running unmodified read-only retail game assets directly into live Vice City gameplay with `0` dropped draws.

@@ -2,20 +2,31 @@
 r"""
 Read-only PE binary verifier for Yellowstone Recomp.
 
-Opens D:\GTA6\GTA6\game_scarlett_master.exe strictly read-only ("rb"), parses
-its PE32+ section table, and validates 100% of exported detour prologues and
-binary patch sites in symbols/rage_scarlett_1.0.2.1.json against actual bytes
+Opens a user-supplied retail game_scarlett_master.exe strictly read-only ("rb"),
+parses its PE32+ section table, and validates 100% of exported detour prologues
+and binary patch sites in symbols/rage_scarlett_1.0.2.1.json against actual bytes
 on disk.
+
+Usage:
+    python scripts/verify_pe_symbols.py <path-to-game_scarlett_master.exe>
+    (or set YS_GAME_DIR to the retail game directory)
 """
 from __future__ import annotations
 
 import json
+import os
 import struct
 import sys
 from pathlib import Path
 
-EXE_PATH = Path(r"D:\GTA6\GTA6\game_scarlett_master.exe")
-SYM_JSON = Path(r"D:\yellowstone\recomp\symbols\rage_scarlett_1.0.2.1.json")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SYM_JSON = REPO_ROOT / "symbols" / "rage_scarlett_1.0.2.1.json"
+if len(sys.argv) > 1:
+    EXE_PATH = Path(sys.argv[1])
+elif os.environ.get("YS_GAME_DIR"):
+    EXE_PATH = Path(os.environ["YS_GAME_DIR"]) / "game_scarlett_master.exe"
+else:
+    EXE_PATH = Path("game_scarlett_master.exe")
 
 
 def parse_pe_sections(f) -> list[tuple[str, int, int, int, int]]:
