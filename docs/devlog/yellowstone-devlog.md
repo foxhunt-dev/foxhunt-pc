@@ -66,6 +66,18 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 20 — `2026-12-09` · Telemetry HUD Overhaul (`F3` Mini -> Expanded -> Off Cycle, Frame Gen HUD Rendering, Live Real vs Generated FPS)
+- **Wired `F3` (`VK_F3`) Hotkey & Default-Mini HUD (`gpu_engine/src/foxhunt_hud.rs`, `gpu_bridge/src/pause_menu.rs`):**
+  - Root-caused `F3` doing nothing: `foxhunt_hud::cycle_mode()` existed but nothing polled `VK_F3`, and `foxhunt_hud::frame()` early-returned while Off.
+  - Added foreground-guarded, edge-triggered `VK_F3` polling at the top of `foxhunt_hud::frame()` (before the `MODE_OFF` early return so `F3` can always bring the HUD back from Off).
+  - Changed startup default from Full to **Mini (`512x28` compact bar)** when `FOXHUNT_HUD` is enabled (`FOXHUNT_HUD=full` still starts Expanded; `FOXHUNT_HUD=0|off` starts Off), cycling **`Mini -> Expanded -> Off -> Mini`** on `F3`.
+  - Fixed the inverted `Item::Hud` toggle in `F10` Pause Menu (`pause_menu.rs`) so it stays live-synced with `F3` and cycles `Mini (F3) -> Expanded (F3) -> Off (F3)`.
+- **Fixed HUD Disappearing Under Frame Generation & Added Real vs Generated FPS (`gpu_engine/src/dlssfg.rs`, `foxhunt_hud.rs`):**
+  - Added `foxhunt_hud::draw(...)` to `dlssfg::Presenting::show()` so the HUD stamps cleanly on every presented frame when DLSS FG / FSR FG / MVFG is active (bumped upload ring to `6` slots / `RETIRE_AFTER = 64` for 240–300+ FG FPS).
+  - Added monotonic `TOTAL_GENERATED` tracking and `dlssfg::hud_info()` (covering both native DLSS/FSR/MVFG and Streamline DLSS-G), plus accurate upscaler badge detection (`DLSS 4` / `FSR` / `DITTO` / `NATIVE`).
+  - When Frame Gen is ON, **Mini** displays **`OUT FPS | REAL:xx.x | GEN:+xx.x 2X/3X/4X | MS | VRAM | F3:EXPAND`** and **Expanded** displays **`OUT FPS`** hero alongside **`REAL FPS`**, **`GEN FPS (+xx.x 2X)`**, **`1% REAL`**, **`REAL MS`**, and **`GPU STALL`**.
+  - Verified **`2/2`** `foxhunt_hud` unit tests, **`1/1`** CTest, and live Vice City `FOXHUNT_HUD_CAPTURE=1` screenshots across Mini (FG OFF), Mini (DLSS FG 2x), and Expanded (DLSS FG 2x).
+
 ### Entry 19 — `2026-12-09` · DXIL Wave 11A (`SLOT_SHIFTS <= 0x80` + Unsigned Add-Wrap Elision), Dev Ultra Live Verification & `F10` Pause Menu Preset
 - **DXIL Wave 11A (`crates/foxhunt-shader/src/emit/bitcode/opt.rs`):**
   - Expanded `max_u32()` with exact 32-bit unsigned upper bounds for `SLOT_SHIFTS` (`t253` `<= SHIFT_STRUCTURE = 0x80`), `Shl` (`u32::MAX << shift` even on unknown LHS), `Add`, `Mul`, `UDiv`, and `URem`.

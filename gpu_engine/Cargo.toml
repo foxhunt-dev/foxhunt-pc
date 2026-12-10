@@ -46,6 +46,9 @@ windows = { version = "0.62.2", features = [
 [build-dependencies]
 cc = "1"
 
+[dev-dependencies]
+foxhunt-shader = { path = "../crates/foxhunt-shader", features = ["host"] }
+
 [features]
 diagnostics = []
 aftermath = []

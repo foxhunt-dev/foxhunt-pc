@@ -1,21 +1,29 @@
-//! Foxhunt live in-game telemetry HUD (`FOXHUNT_HUD=1`, default ON; F3 cycles Full -> Mini -> Off).
+//! Yellowstone live in-game telemetry HUD (`FOXHUNT_HUD=1`, default MINI; F3 cycles Mini -> Expanded -> Off).
 //!
-//! Renders Foxhunt's signature dark-obsidian & amber-gold/electric-cyan telemetry dashboard
+//! Renders Yellowstone's dark-obsidian & amber-gold/electric-cyan telemetry dashboard
 //! directly into an upload ring buffer and stamps it onto the presented swapchain backbuffer
 //! via a single `CopyTextureRegion` (~0.01 ms GPU, <0.05 ms amortized CPU at 8 Hz).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetProcessTimes};
 
 use crate::host::Host;
 use crate::hostmem::{Place, Pool};
+
+unsafe extern "system" {
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+}
+
+/// Virtual-key code for `F3` (cycles HUD: Mini -> Expanded -> Off -> Mini).
+const VK_F3: i32 = 0x72;
 
 /// Logical HUD dimensions (scaled 1x at <=1080p, 2x at 4K).
 const HUD_W: u32 = 512;
@@ -24,11 +32,11 @@ const MINI_H: u32 = 28;
 const MARGIN: u32 = 16;
 const HISTORY: usize = 180;
 const REFRESH: Duration = Duration::from_millis(125);
-const UPLOADS: usize = 4;
-const RETIRE_AFTER: u64 = 16;
+const UPLOADS: usize = 6;
+const RETIRE_AFTER: u64 = 64;
 const TARGET_FPS: f64 = 60.0;
 
-// Foxhunt original Obsidian + Amber-Gold + Electric-Cyan palette (RGB).
+// Obsidian + Amber-Gold + Electric-Cyan palette (RGB).
 const COL_BG_TOP: [u8; 3] = [13, 20, 32];
 const COL_BG_BOT: [u8; 3] = [8, 12, 20];
 const COL_BORDER: [u8; 3] = [36, 49, 70];
@@ -45,34 +53,49 @@ const COL_MUTED: [u8; 3] = [118, 138, 166];
 const COL_TRACK: [u8; 3] = [26, 36, 54];
 const COL_DARK: [u8; 3] = [10, 14, 22];
 
-/// Display mode cycled with F3 (0 = Full, 1 = Mini, 2 = Off, u8::MAX = unread).
+/// Telemetry HUD display modes.
+pub const MODE_FULL: u8 = 0;
+pub const MODE_MINI: u8 = 1;
+pub const MODE_OFF: u8 = 2;
+
+/// Display mode cycled with F3 (`MODE_MINI` -> `MODE_FULL` -> `MODE_OFF` -> `MODE_MINI`; `u8::MAX` = unread).
 static MODE: AtomicU8 = AtomicU8::new(u8::MAX);
+/// Edge-detection latch for the `F3` hotkey.
+static F3_HELD: AtomicBool = AtomicBool::new(false);
 
 fn current_mode() -> u8 {
     let m = MODE.load(Ordering::Relaxed);
     if m != u8::MAX {
         return m;
     }
-    let init = if std::env::var("FOXHUNT_HUD")
-        .map(|v| !matches!(v.trim(), "0" | "false" | "off"))
-        .unwrap_or(true)
-    {
-        0
-    } else {
-        2
+    let init = match std::env::var("FOXHUNT_HUD") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" => MODE_OFF,
+            "full" | "expanded" | "2" => MODE_FULL,
+            _ => MODE_MINI,
+        },
+        Err(_) => MODE_MINI,
     };
     let _ = MODE.compare_exchange(u8::MAX, init, Ordering::AcqRel, Ordering::Relaxed);
     MODE.load(Ordering::Relaxed)
 }
 
-/// Returns the current Foxhunt telemetry HUD mode (`0` = Full, `1` = Compact, `2` = Off).
+fn mode_name(mode: u8) -> &'static str {
+    match mode {
+        MODE_FULL => "Expanded",
+        MODE_MINI => "Mini",
+        _ => "Off",
+    }
+}
+
+/// Returns the current telemetry HUD mode (`MODE_FULL = 0`, `MODE_MINI = 1`, `MODE_OFF = 2`).
 pub fn mode() -> u8 {
     current_mode()
 }
 
-/// Sets the Foxhunt telemetry HUD mode live (`0` = Full, `1` = Compact, `2` = Off).
+/// Sets the telemetry HUD mode live (`MODE_FULL = 0`, `MODE_MINI = 1`, `MODE_OFF = 2`).
 pub fn set_mode(mode: u8) {
-    MODE.store(mode.min(2), Ordering::Release);
+    MODE.store(mode.min(MODE_OFF), Ordering::Release);
 }
 
 /// Per-second engine figures fed by `host`'s frame-rate meter (stored as f32 bits).
@@ -83,10 +106,45 @@ static COPY_MB: AtomicU32 = AtomicU32::new(0);
 
 static HUD: Mutex<Option<Overlay>> = Mutex::new(None);
 
-/// Cycles the Foxhunt telemetry HUD between Full -> Mini -> Off (bound to F3).
-pub fn cycle_mode() {
-    let prev = current_mode();
-    MODE.store((prev + 1) % 3, Ordering::Release);
+/// Cycles the telemetry HUD: `Mini -> Expanded (Full) -> Off -> Mini` (bound to `F3`).
+pub fn cycle_mode() -> u8 {
+    let next = match current_mode() {
+        MODE_MINI => MODE_FULL,
+        MODE_FULL => MODE_OFF,
+        _ => MODE_MINI,
+    };
+    MODE.store(next, Ordering::Release);
+    next
+}
+
+/// Returns `true` when the active foreground window belongs to this game process.
+fn process_is_foreground() -> bool {
+    // SAFETY: plain Win32 foreground window query.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
+}
+
+/// Edge-triggered `F3` hotkey polling; called once per title frame even while the HUD is Off
+/// so pressing `F3` can always re-enable it.
+fn poll_f3_hotkey() {
+    if !process_is_foreground() {
+        F3_HELD.store(false, Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: plain Win32 key-state query.
+    let down = (unsafe { GetAsyncKeyState(VK_F3) } & (0x8000u16 as i16)) != 0;
+    let was_down = F3_HELD.swap(down, Ordering::Relaxed);
+    if down && !was_down {
+        let next = cycle_mode();
+        tracing::info!(mode = mode_name(next), "Telemetry HUD mode cycled (F3)");
+    }
 }
 
 /// Updates the per-second GPU/submission/upload counters from `host`'s frame meter.
@@ -97,16 +155,17 @@ pub(crate) fn second(busy_pct: f64, submit_ms: f64, stall_ms: f64, copy_mb: f64)
     COPY_MB.store((copy_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
-/// Called once per presented title frame to record frametime telemetry.
+/// Called once per presented title frame to poll `F3` and record frametime telemetry.
 pub(crate) fn frame() {
-    if current_mode() == 2 {
+    poll_f3_hotkey();
+    if current_mode() == MODE_OFF {
         return;
     }
     let mut guard = HUD.lock().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Overlay::new).frame();
 }
 
-/// Records the `CopyTextureRegion` that stamps the Foxhunt HUD onto `back` (which must be in `COPY_DEST`).
+/// Records the `CopyTextureRegion` that stamps the HUD onto `back` (which must be in `COPY_DEST`).
 pub(crate) fn draw(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
@@ -115,7 +174,7 @@ pub(crate) fn draw(
     width: u32,
     height: u32,
 ) {
-    if current_mode() == 2 {
+    if current_mode() == MODE_OFF {
         return;
     }
     let mut guard = HUD.lock().unwrap_or_else(|e| e.into_inner());
@@ -426,9 +485,16 @@ impl Canvas {
 /// Snapshot of live engine telemetry rendered by the HUD.
 struct Snapshot {
     gpu_name: String,
+    /// Real rendered engine FPS (always the true title frame rate).
     live_fps: f64,
     avg_fps: f64,
     low_1pct_fps: f64,
+    /// Frame Generation telemetry (active when DLSS FG / FSR FG / MVFG / Streamline FG is running).
+    fg_active: bool,
+    fg_mult: u32,
+    fg_label: &'static str,
+    gen_fps: f64,
+    output_fps: f64,
     frame_ms: f64,
     spike_ms: f64,
     stall_ms: f64,
@@ -502,12 +568,17 @@ fn render_full(s: &Snapshot) -> Canvas {
     }
 
     // ── Header Bar (y=7..23) ──────────────────────────────────────────────
-    c.rounded_box(10, 7, 56, 14, COL_AMBER, COL_AMBER);
-    c.text(14, 11, "FOXHUNT", 1, COL_DARK);
-    c.text(74, 11, &s.gpu_name, 1, COL_CYAN);
-    let badge_x = 74 + (s.gpu_name.len() as i32) * 6 + 8;
-    c.text(badge_x, 11, s.dlss_label, 1, COL_MUTED);
-    c.text(badge_x + (s.dlss_label.len() as i32) * 6 + 10, 11, "F3", 1, COL_BORDER);
+    c.rounded_box(10, 7, 46, 14, COL_AMBER, COL_AMBER);
+    c.text(15, 11, "YSTONE", 1, COL_DARK);
+    c.text(64, 11, &s.gpu_name, 1, COL_CYAN);
+    let badge_x = 64 + (s.gpu_name.len() as i32) * 6 + 8;
+    let tech_str = if s.fg_active {
+        format!("{} + {} {}X", s.dlss_label, s.fg_label, s.fg_mult)
+    } else {
+        s.dlss_label.to_owned()
+    };
+    c.text(badge_x, 11, &tech_str, 1, if s.fg_active { COL_AMBER } else { COL_MUTED });
+    c.text(badge_x + (tech_str.len() as i32) * 6 + 10, 11, "F3:HIDE", 1, COL_MUTED);
 
     // Status pill top-right
     let (status_txt, status_col) = if s.dropped_per_frame >= 0.5 {
@@ -524,21 +595,42 @@ fn render_full(s: &Snapshot) -> Canvas {
     c.text(pill_x + 14, 11, status_txt, 1, status_col);
 
     // ── Hero Metrics Row (y=28..56) ───────────────────────────────────────
-    let fps_str = format!("{:>4.1}", s.live_fps.clamp(0.0, 999.9));
-    c.text(12, 33, &fps_str, 2, fps_color(s.live_fps));
-    c.text(12 + (fps_str.len() as i32) * 12 + 4, 40, "FPS", 1, COL_MUTED);
+    if s.fg_active {
+        let out_str = format!("{:>5.1}", s.output_fps.clamp(0.0, 999.9));
+        c.text(10, 33, &out_str, 2, fps_color(s.output_fps));
+        let unit_x = 10 + (out_str.len() as i32) * 12 + 4;
+        c.text(unit_x, 31, "OUT", 1, COL_CYAN);
+        c.text(unit_x, 41, "FPS", 1, COL_MUTED);
 
-    let cols: [(&str, String, [u8; 3]); 5] = [
-        ("AVG FPS", format!("{:.1}", s.avg_fps.clamp(0.0, 999.9)), fps_color(s.avg_fps)),
-        ("1% LOW", format!("{:.1}", s.low_1pct_fps.clamp(0.0, 999.9)), fps_color(s.low_1pct_fps)),
-        ("FRAME", format!("{:.1}MS", s.frame_ms.clamp(0.0, 999.9)), ms_color(s.frame_ms)),
-        ("PEAK", format!("{:.0}MS", s.spike_ms.clamp(0.0, 9999.0)), ms_color(s.spike_ms)),
-        ("GPU STALL", format!("{:.1}MS", s.stall_ms.clamp(0.0, 999.9)), if s.stall_ms > 2.0 { COL_AMBER } else { COL_EMERALD }),
-    ];
-    for (i, (label, val, col)) in cols.iter().enumerate() {
-        let cx = 112 + i as i32 * 78;
-        c.text(cx, 30, label, 1, COL_MUTED);
-        c.text(cx, 41, val, 1, *col);
+        let cols: [(&str, String, [u8; 3]); 5] = [
+            ("REAL FPS", format!("{:.1}", s.live_fps.clamp(0.0, 999.9)), fps_color(s.live_fps)),
+            ("GEN FPS", format!("+{:.1} {}X", s.gen_fps.clamp(0.0, 999.9), s.fg_mult), COL_CYAN),
+            ("1% REAL", format!("{:.1}", s.low_1pct_fps.clamp(0.0, 999.9)), fps_color(s.low_1pct_fps)),
+            ("REAL MS", format!("{:.1}MS", s.frame_ms.clamp(0.0, 999.9)), ms_color(s.frame_ms)),
+            ("GPU STALL", format!("{:.1}MS", s.stall_ms.clamp(0.0, 999.9)), if s.stall_ms > 2.0 { COL_AMBER } else { COL_EMERALD }),
+        ];
+        for (i, (label, val, col)) in cols.iter().enumerate() {
+            let cx = 112 + i as i32 * 78;
+            c.text(cx, 30, label, 1, COL_MUTED);
+            c.text(cx, 41, val, 1, *col);
+        }
+    } else {
+        let fps_str = format!("{:>4.1}", s.live_fps.clamp(0.0, 999.9));
+        c.text(12, 33, &fps_str, 2, fps_color(s.live_fps));
+        c.text(12 + (fps_str.len() as i32) * 12 + 4, 40, "FPS", 1, COL_MUTED);
+
+        let cols: [(&str, String, [u8; 3]); 5] = [
+            ("AVG FPS", format!("{:.1}", s.avg_fps.clamp(0.0, 999.9)), fps_color(s.avg_fps)),
+            ("1% LOW", format!("{:.1}", s.low_1pct_fps.clamp(0.0, 999.9)), fps_color(s.low_1pct_fps)),
+            ("FRAME", format!("{:.1}MS", s.frame_ms.clamp(0.0, 999.9)), ms_color(s.frame_ms)),
+            ("PEAK", format!("{:.0}MS", s.spike_ms.clamp(0.0, 9999.0)), ms_color(s.spike_ms)),
+            ("GPU STALL", format!("{:.1}MS", s.stall_ms.clamp(0.0, 999.9)), if s.stall_ms > 2.0 { COL_AMBER } else { COL_EMERALD }),
+        ];
+        for (i, (label, val, col)) in cols.iter().enumerate() {
+            let cx = 112 + i as i32 * 78;
+            c.text(cx, 30, label, 1, COL_MUTED);
+            c.text(cx, 41, val, 1, *col);
+        }
     }
 
     // ── Live Frametime Telemetry Graph (y=58..124) ────────────────────────
@@ -717,14 +809,20 @@ fn render_full(s: &Snapshot) -> Canvas {
 
     // Card 6: TARGET FPS (dynamic from FOXHUNT_FRAME_RATE, default 60)
     let tgt_fps = target_fps();
+    let cmp_fps = if s.fg_active { s.output_fps } else { s.live_fps };
     c.rounded_box(c3x, row2_y, card_w, card_h, COL_CARD, COL_CARD_BORDER);
-    c.text(c3x + 7, row2_y + 6, &format!("{:.0} FPS TARGET", tgt_fps), 1, COL_AMBER);
-    let pct = (s.live_fps / tgt_fps * 100.0).clamp(0.0, 200.0);
-    let delta = s.live_fps - tgt_fps;
-    let tgt_col = fps_color(s.live_fps);
+    let tgt_hdr = if s.fg_active {
+        format!("{:.0} FPS TARGET (OUT)", tgt_fps)
+    } else {
+        format!("{:.0} FPS TARGET", tgt_fps)
+    };
+    c.text(c3x + 7, row2_y + 6, &tgt_hdr, 1, COL_AMBER);
+    let pct = (cmp_fps / tgt_fps * 100.0).clamp(0.0, 200.0);
+    let delta = cmp_fps - tgt_fps;
+    let tgt_col = fps_color(cmp_fps);
     c.text(c3x + 7, row2_y + 19, &format!("{:.0}%", pct), 1, tgt_col);
     c.text_right(c3x + card_w - 7, row2_y + 19, &format!("{:+.1} FPS", delta), 1, tgt_col);
-    c.progress_bar(c3x + 7, row2_y + 34, card_w - 14, 5, s.live_fps / tgt_fps, tgt_col);
+    c.progress_bar(c3x + 7, row2_y + 34, card_w - 14, 5, cmp_fps / tgt_fps, tgt_col);
 
     c
 }
@@ -741,14 +839,24 @@ fn render_mini(s: &Snapshot) -> Canvas {
         c.set(0, y, COL_BORDER);
         c.set(HUD_W as i32 - 1, y, COL_BORDER);
     }
-    c.rounded_box(8, 7, 52, 14, COL_AMBER, COL_AMBER);
-    c.text(11, 11, "FOXHUNT", 1, COL_DARK);
-    c.text(68, 11, &format!("{:>4.1} FPS", s.live_fps), 1, fps_color(s.live_fps));
-    c.text(128, 11, &format!("1%:{:>4.1}", s.low_1pct_fps), 1, fps_color(s.low_1pct_fps));
-    c.text(188, 11, &format!("{:>4.1}MS", s.frame_ms), 1, ms_color(s.frame_ms));
-    c.text(242, 11, &format!("VRAM {:.1}G", s.vram_used_gb), 1, COL_CYAN);
-    c.text(320, 11, &format!("RAM {:.1}G", s.ram_used_gb), 1, COL_TEXT);
-    c.text_right(HUD_W as i32 - 10, 11, "F3", 1, COL_MUTED);
+    c.rounded_box(8, 7, 44, 14, COL_AMBER, COL_AMBER);
+    c.text(12, 11, "YSTONE", 1, COL_DARK);
+    if s.fg_active {
+        c.text(60, 11, &format!("{:>5.1} FPS", s.output_fps.clamp(0.0, 999.9)), 1, fps_color(s.output_fps));
+        c.text(122, 11, &format!("REAL:{:>5.1}", s.live_fps.clamp(0.0, 999.9)), 1, fps_color(s.live_fps));
+        c.text(190, 11, &format!("GEN:+{:>5.1}", s.gen_fps.clamp(0.0, 999.9)), 1, COL_CYAN);
+        c.text(258, 11, &format!("{}X", s.fg_mult), 1, COL_AMBER);
+        c.text(278, 11, &format!("{:>4.1}MS", s.frame_ms.clamp(0.0, 999.9)), 1, ms_color(s.frame_ms));
+        c.text(324, 11, &format!("VRAM {:.1}G", s.vram_used_gb), 1, COL_TEXT);
+    } else {
+        c.text(60, 11, &format!("{:>5.1} FPS", s.live_fps.clamp(0.0, 999.9)), 1, fps_color(s.live_fps));
+        c.text(122, 11, &format!("1%:{:>4.1}", s.low_1pct_fps.clamp(0.0, 999.9)), 1, fps_color(s.low_1pct_fps));
+        c.text(174, 11, &format!("{:>4.1}MS", s.frame_ms.clamp(0.0, 999.9)), 1, ms_color(s.frame_ms));
+        c.text(220, 11, &format!("VRAM {:.1}G", s.vram_used_gb), 1, COL_CYAN);
+        c.text(290, 11, &format!("RAM {:.1}G", s.ram_used_gb), 1, COL_TEXT);
+        c.text(354, 11, s.dlss_label, 1, COL_MUTED);
+    }
+    c.text_right(HUD_W as i32 - 10, 11, "F3:EXPAND", 1, COL_MUTED);
     c
 }
 
@@ -832,6 +940,8 @@ struct Overlay {
     history_ms: VecDeque<f32>,
     prev_draws: u64,
     prev_dropped: u64,
+    prev_fg_generated: u64,
+    fg_gen_ratio_ema: f64,
     prev_cpu_100ns: u64,
     prev_cpu_at: Instant,
     cpu_pct: f64,
@@ -855,11 +965,13 @@ impl Overlay {
             history_ms: VecDeque::with_capacity(HISTORY + 1),
             prev_draws: crate::draw::drawn(),
             prev_dropped: crate::draw::dropped_now(),
+            prev_fg_generated: 0,
+            fg_gen_ratio_ema: 0.0,
             prev_cpu_100ns: process_cpu_100ns(),
             prev_cpu_at: now,
             cpu_pct: 0.0,
             gpu_name: None,
-            last_mode: 0,
+            last_mode: u8::MAX,
             needs_paint: true,
             buffers: None,
             failed: false,
@@ -880,7 +992,7 @@ impl Overlay {
             self.history_ms.push_back(dt_ms as f32);
         }
         self.frames_in_window += 1;
-        let mode = MODE.load(Ordering::Relaxed);
+        let mode = current_mode();
         if mode != self.last_mode {
             self.last_mode = mode;
             self.needs_paint = true;
@@ -953,13 +1065,52 @@ impl Overlay {
             .gpu_name
             .get_or_insert_with(|| host.adapter_short_name())
             .clone();
-        let dlss_label = if crate::dlss::on() { "DLSS 4" } else { "NATIVE" };
+        let dlss_label = if crate::dlss::on() {
+            match crate::dlss::upscaler() {
+                crate::dlss::DLSS => "DLSS 4",
+                crate::dlss::FSR => "FSR",
+                crate::dlss::DITTO => "DITTO",
+                _ => "NATIVE",
+            }
+        } else {
+            "NATIVE"
+        };
+
+        let (fg_active, fg_mult, fg_label, gen_fps, output_fps) =
+            if let Some((label, mult, total_gen)) = crate::dlssfg::hud_info() {
+                let nominal_extra = f64::from(mult.saturating_sub(1));
+                let ratio = if total_gen > 0 && self.prev_fg_generated > 0 {
+                    let delta_gen = total_gen.saturating_sub(self.prev_fg_generated) as f64;
+                    let inst_ratio = (delta_gen / frames).clamp(0.0, nominal_extra);
+                    if self.fg_gen_ratio_ema <= 0.01 {
+                        self.fg_gen_ratio_ema = inst_ratio;
+                    } else {
+                        self.fg_gen_ratio_ema = self.fg_gen_ratio_ema * 0.75 + inst_ratio * 0.25;
+                    }
+                    self.fg_gen_ratio_ema
+                } else {
+                    self.fg_gen_ratio_ema = nominal_extra;
+                    nominal_extra
+                };
+                self.prev_fg_generated = total_gen;
+                let g_fps = live_fps * ratio;
+                (true, mult, label, g_fps, live_fps + g_fps)
+            } else {
+                self.prev_fg_generated = 0;
+                self.fg_gen_ratio_ema = 0.0;
+                (false, 1, "", 0.0, live_fps)
+            };
 
         Snapshot {
             gpu_name,
             live_fps,
             avg_fps,
             low_1pct_fps,
+            fg_active,
+            fg_mult,
+            fg_label,
+            gen_fps,
+            output_fps,
             frame_ms: recent_ms,
             spike_ms,
             stall_ms,
@@ -997,9 +1148,13 @@ impl Overlay {
         if self.failed {
             return;
         }
-        let mode = MODE.load(Ordering::Relaxed);
-        if mode == 2 {
+        let mode = current_mode();
+        if mode == MODE_OFF {
             return;
+        }
+        if mode != self.last_mode {
+            self.last_mode = mode;
+            self.needs_paint = true;
         }
         self.draws += 1;
         let now = self.draws;
@@ -1028,7 +1183,7 @@ impl Overlay {
         }
         if self.needs_paint || self.cached_snapshot.is_none() {
             let snap = self.build_snapshot(host);
-            let canvas = if mode == 1 {
+            let canvas = if mode == MODE_MINI {
                 render_mini(&snap)
             } else {
                 render_full(&snap)
@@ -1042,7 +1197,7 @@ impl Overlay {
         let Some(buffers) = &self.buffers else {
             return;
         };
-        let logical_h = if mode == 1 { MINI_H } else { HUD_H };
+        let logical_h = if mode == MODE_MINI { MINI_H } else { HUD_H };
         let ow = HUD_W * sc;
         let oh = logical_h * sc;
         if ow >= width || oh >= height {
@@ -1099,21 +1254,27 @@ impl Overlay {
 mod tests {
     use super::*;
 
-    #[test]
-    fn foxhunt_hud_renders_all_formats_and_modes_cleanly() {
+    fn sample_snapshot(fg_active: bool, fg_mult: u32) -> Snapshot {
         let mut hist = Vec::with_capacity(HISTORY);
         for i in 0..HISTORY {
-            let base = 16.7 + (i as f32 * 0.25).sin() * 1.5;
-            let ms = if i == 110 { 28.5 } else if i == 155 { 21.2 } else { base };
+            let base = 14.6 + (i as f32 * 0.25).sin() * 1.2;
+            let ms = if i == 110 { 24.5 } else if i == 155 { 19.2 } else { base };
             hist.push(ms);
         }
-        let snap = Snapshot {
+        let real = 68.5;
+        let gen_fps = if fg_active { real * f64::from(fg_mult - 1) } else { 0.0 };
+        Snapshot {
             gpu_name: "RTX 5090".to_owned(),
-            live_fps: 59.4,
-            avg_fps: 57.8,
-            low_1pct_fps: 51.2,
-            frame_ms: 16.8,
-            spike_ms: 28.5,
+            live_fps: real,
+            avg_fps: 67.8,
+            low_1pct_fps: 58.2,
+            fg_active,
+            fg_mult: if fg_active { fg_mult } else { 1 },
+            fg_label: if fg_active { "DLSS FG" } else { "" },
+            gen_fps,
+            output_fps: real + gen_fps,
+            frame_ms: 14.6,
+            spike_ms: 24.5,
             stall_ms: 0.1,
             gpu_busy_pct: 96.0,
             draws_per_frame: 3920.0,
@@ -1135,23 +1296,42 @@ mod tests {
             streamed_tex_gb: 4.5,
             dlss_label: "DLSS 4",
             history_ms: hist,
-        };
-        let full = render_full(&snap);
-        assert_eq!(full.w, HUD_W as usize);
-        assert_eq!(full.h, HUD_H as usize);
-        for fmt in [
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_FORMAT_R10G10B10A2_UNORM,
-            DXGI_FORMAT_R16G16B16A16_FLOAT,
-        ] {
-            let pb = pixel_bytes(fmt).unwrap() as usize;
-            let pitch = (HUD_W as usize * pb).next_multiple_of(256);
-            let encoded = full.encode(fmt, 1, pitch);
-            assert_eq!(encoded.len(), pitch * HUD_H as usize);
         }
-        let mini = render_mini(&snap);
-        assert_eq!(mini.w, HUD_W as usize);
-        assert_eq!(mini.h, MINI_H as usize);
+    }
+
+    #[test]
+    fn foxhunt_hud_renders_all_formats_and_modes_cleanly() {
+        for (fg_on, mult) in [(false, 1), (true, 2), (true, 3), (true, 4)] {
+            let snap = sample_snapshot(fg_on, mult);
+            let full = render_full(&snap);
+            assert_eq!(full.w, HUD_W as usize);
+            assert_eq!(full.h, HUD_H as usize);
+            for fmt in [
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ] {
+                let pb = pixel_bytes(fmt).unwrap() as usize;
+                let pitch = (HUD_W as usize * pb).next_multiple_of(256);
+                let encoded = full.encode(fmt, 1, pitch);
+                assert_eq!(encoded.len(), pitch * HUD_H as usize);
+            }
+            let mini = render_mini(&snap);
+            assert_eq!(mini.w, HUD_W as usize);
+            assert_eq!(mini.h, MINI_H as usize);
+        }
+    }
+
+    #[test]
+    fn f3_cycle_starts_mini_then_expanded_then_off_then_mini() {
+        MODE.store(u8::MAX, Ordering::Release);
+        assert_eq!(mode(), MODE_MINI);
+        assert_eq!(cycle_mode(), MODE_FULL);
+        assert_eq!(mode(), MODE_FULL);
+        assert_eq!(cycle_mode(), MODE_OFF);
+        assert_eq!(mode(), MODE_OFF);
+        assert_eq!(cycle_mode(), MODE_MINI);
+        assert_eq!(mode(), MODE_MINI);
     }
 }

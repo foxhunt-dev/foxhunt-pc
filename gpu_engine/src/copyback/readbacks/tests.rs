@@ -172,7 +172,8 @@ fn run_writes(
         })
         .collect();
     let runs: Vec<_> = lists.iter().collect();
-    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
+    let mut merged = crate::barriers::MergedBarriers::default();
+    let behind = copyback::behind(host, &runs, number, &mut Vec::new(), &mut merged).expect("readback commands");
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
     commands.push(Some(behind));
     gpu_finished(host, queue, &commands);

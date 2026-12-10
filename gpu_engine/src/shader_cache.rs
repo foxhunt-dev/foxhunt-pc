@@ -419,7 +419,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(test)]
-#[path = "../../foxhunt-shader/tests/page_boundaries/dispatch.rs"]
+#[path = "../../crates/foxhunt-shader/tests/page_boundaries/dispatch.rs"]
 mod page_boundary;
 
 #[cfg(test)]

@@ -622,11 +622,27 @@ fn step_item(st: &mut MenuState, item: Item, delta: i32) {
             st.status_note = format!("Mouse look sensitivity: {:.1}x (live)", st.cfg.mouse_sens);
         }
         Item::Hud => {
-            st.cfg.hud_enabled = !st.cfg.hud_enabled;
-            foxhunt_gpu::foxhunt_hud::set_mode(if st.cfg.hud_enabled { 1 } else { 0 });
+            // Cycle Mini -> Expanded -> Off -> Mini (in sync with F3).
+            let next_mode = match foxhunt_gpu::foxhunt_hud::mode() {
+                foxhunt_gpu::foxhunt_hud::MODE_MINI => {
+                    if delta < 0 { foxhunt_gpu::foxhunt_hud::MODE_OFF } else { foxhunt_gpu::foxhunt_hud::MODE_FULL }
+                }
+                foxhunt_gpu::foxhunt_hud::MODE_FULL => {
+                    if delta < 0 { foxhunt_gpu::foxhunt_hud::MODE_MINI } else { foxhunt_gpu::foxhunt_hud::MODE_OFF }
+                }
+                _ => {
+                    if delta < 0 { foxhunt_gpu::foxhunt_hud::MODE_FULL } else { foxhunt_gpu::foxhunt_hud::MODE_MINI }
+                }
+            };
+            foxhunt_gpu::foxhunt_hud::set_mode(next_mode);
+            st.cfg.hud_enabled = next_mode != foxhunt_gpu::foxhunt_hud::MODE_OFF;
             st.status_note = format!(
-                "Telemetry HUD: {}",
-                if st.cfg.hud_enabled { "ON" } else { "OFF" }
+                "Telemetry HUD: {} (press F3 anytime)",
+                match next_mode {
+                    foxhunt_gpu::foxhunt_hud::MODE_MINI => "Mini",
+                    foxhunt_gpu::foxhunt_hud::MODE_FULL => "Expanded",
+                    _ => "Off",
+                }
             );
         }
         // Restart-required settings
@@ -950,7 +966,12 @@ fn item_display(st: &MenuState, item: Item) -> (&'static str, String, &'static s
         ),
         Item::Hud => (
             "Telemetry HUD (F3)",
-            if st.cfg.hud_enabled { "On" } else { "Off" }.to_owned(),
+            match foxhunt_gpu::foxhunt_hud::mode() {
+                foxhunt_gpu::foxhunt_hud::MODE_MINI => "Mini (F3)",
+                foxhunt_gpu::foxhunt_hud::MODE_FULL => "Expanded (F3)",
+                _ => "Off (F3)",
+            }
+            .to_owned(),
             "LIVE",
             Tone::Now,
         ),
