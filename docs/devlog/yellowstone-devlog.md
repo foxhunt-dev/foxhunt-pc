@@ -66,6 +66,19 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 19 — `2026-12-09` · DXIL Wave 11A (`SLOT_SHIFTS <= 0x80` + Unsigned Add-Wrap Elision), Dev Ultra Live Verification & `F10` Pause Menu Preset
+- **DXIL Wave 11A (`crates/foxhunt-shader/src/emit/bitcode/opt.rs`):**
+  - Expanded `max_u32()` with exact 32-bit unsigned upper bounds for `SLOT_SHIFTS` (`t253` `<= SHIFT_STRUCTURE = 0x80`), `Shl` (`u32::MAX << shift` even on unknown LHS), `Add`, `Mul`, `UDiv`, and `URem`.
+  - Added unsigned add-wrap & constant-bounded `icmp ult`/`ule`/`ugt`/`uge` folding in `simplify()`, eliminating provably non-wrapping `shifted()` wrap checks (`icmp ult (add off, shift), shift` + `select`) and redundant `UMin(_, 0x7FFF_FFC0)` buffer-offset clamps.
+  - Passed **`59/59`** `foxhunt-shader` unit & live D3D12 GPU tests (including new `wave11_slot_shifts_bounds_and_unsigned_add_wrap_elision`), **`1/1`** CTest, dual NVIDIA `wave32` + AMD `wave64` `dxc -dumpbin` audit (`rc=0` on all 5 hot shaders), and precompiled all **`25,753 / 25,753`** retail shaders (`0` panics).
+- **Live Dev Ultra Verification & `F10` Pause Menu Preset (`gpu_bridge/src/pause_menu.rs`, `perf_hooks.rs`):**
+  - Live-tested **52 maxed RAGE `0x6F8` Dev Ultra overrides** (`ultra=3` across shadows/GI/RT/volumetrics/water/reflections/BVH/POM/trees, `lod_scale=2.0`, `grass_lod=2.0`, `tex_lod_scale_global=2.0`, `small_cull_threshold=0`, `ssro_sample_count=8`, `water_reflection_res=2048x1024`, `volumetrics_raymarch_resolution_unclamped=1`, `vrs_enabled=0`) across **15 consecutive Vice City teleports** at `2560x1440` (DLSS 4 Balanced, Frame Gen OFF) with `0` GPU errors, `0` dropped draws, and GPU-direct PNG screenshot verification (`43.2–44.2 FPS` in `7,400–7,800`-draw dense urban, `48.6 FPS` ocean strip, `60–67 FPS` mid-density).
+  - Added one-click **`Dev Ultra (Beyond Console)`** preset to Tab 2 of the `F10` Pause Menu (`Series X Ultra -> Dev Ultra -> High 60+ -> Max Raw FPS`).
+  - Replaced the 2 underwater/brush `BENCH_SPOTS` teleport coordinates in `perf_hooks.rs` (`South Promenade`, `Bayfront`) with dry Vice City street spots (`Midtown Ave`, `North Strip`).
+- **Live Wave 11 Verification (`2560x1440` Full Series X Ultra, DLSS 4 Balanced, Frame Gen OFF):**
+  - Held **`62.0–63.4 FPS` (`15.8–16.1 ms/frame`, `99th 18.8–19.2 ms`, worst `19.6 ms`, `0` errors, `0` dropped draws)** even on a heavy **`6,573–6,979`-draw** Vice City traffic window.
+  - Refreshed portable AVX2 `Yellowstone-PC-Portable.zip` & `Yellowstone-PC-RTX3090.zip` (`ZERO_GAME_FILES_AUDIT=PASS`).
+
 ### Entry 18 — `2026-12-09` · DXIL Wave 10 (`Saturate(v_mul_legacy_f32)` + Sign-of-Zero-Blind 10-Inst `FMax`/`FMin` Guard Elision + `select i1`/`FACTS` + `lshr(shl)` Folding: `68.6–70.0 FPS` `1080p` / `67.0–69.5 FPS` `1440p` Full Series X Ultra)
 - **DXIL Wave 10 (`crates/foxhunt-shader/src/emit/bitcode/opt.rs`):**
   - **Exact `Saturate(v_mul_legacy_f32(a, b))` Guard Elision:** per D3D12 spec, `Saturate` maps both `NaN` and `-0.0` to `+0.0`, so `Saturate(v_mul_legacy_f32(a, b)) === Saturate(fmul(a, b))` for **all** float pairs (including `0 * Inf` and `0 * NaN`) with zero finiteness precondition.

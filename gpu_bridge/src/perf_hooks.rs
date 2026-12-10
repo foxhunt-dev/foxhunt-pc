@@ -408,9 +408,9 @@ struct WarpSpot {
 const BENCH_SPOTS: [WarpSpot; 5] = [
     WarpSpot { name: "Vice Beach - Ocean Strip", x: 1448.1, y: 360.0, z: 10.0, heading_deg: 270.0 },
     WarpSpot { name: "Vice City - Downtown", x: -2.1, y: 51.2, z: 10.0, heading_deg: 180.0 },
-    WarpSpot { name: "Vice Beach - South Promenade", x: 1250.0, y: -350.0, z: 10.0, heading_deg: 90.0 },
     WarpSpot { name: "Leonida - Highway Overpass", x: -450.0, y: 950.0, z: 25.0, heading_deg: 0.0 },
-    WarpSpot { name: "Vice City - Bayfront", x: 640.0, y: -120.0, z: 12.0, heading_deg: 45.0 },
+    WarpSpot { name: "Vice City - Midtown Ave", x: 180.0, y: 420.0, z: 14.0, heading_deg: 90.0 },
+    WarpSpot { name: "Vice Beach - North Strip", x: 1380.0, y: 680.0, z: 12.0, heading_deg: 180.0 },
 ];
 
 static WARP_SPOT_IDX: AtomicU32 = AtomicU32::new(0);

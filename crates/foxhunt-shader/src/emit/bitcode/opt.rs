@@ -46,7 +46,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{ROOT_CBV_SPACE, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -718,6 +718,61 @@ impl Module {
         sf
     }
 
+    /// True if `v` is an `i32` dword loaded from the host's `SLOT_SHIFTS` (`t253`,
+    /// `ROOT_CBV_SPACE`) table (through `Extract(_, 0)` and optional `Bitcast`).
+    /// Every dword in `SLOT_SHIFTS` is `{0, 4, 8, 12}` for raw buffer views or
+    /// `SHIFT_STRUCTURE` (`0x80`) for RTAS slots — strictly `<= SHIFT_STRUCTURE`.
+    fn is_slot_shifts_load(&self, v: V) -> bool {
+        let mut cur = v;
+        if let V::Inst(bi) = cur
+            && let Op::Cast(Cast::Bitcast, inner) = self.insts[bi as usize].op
+        {
+            cur = inner;
+        }
+        let V::Inst(ei) = cur else { return false };
+        let Op::Extract(ld_v, 0) = self.insts[ei as usize].op else {
+            return false;
+        };
+        let V::Inst(li) = ld_v else { return false };
+        let Op::Call(lf, args) = &self.insts[li as usize].op else {
+            return false;
+        };
+        if !self.funcs[*lf as usize].name.starts_with("dx.op.rawBufferLoad") {
+            return false;
+        }
+        let Some(&V::Inst(ai)) = args.get(1) else {
+            return false;
+        };
+        let Op::Call(af, aargs) = &self.insts[ai as usize].op else {
+            return false;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Inst(ci)) = aargs.get(1) else {
+            return false;
+        };
+        let Op::Call(cf, cargs) = &self.insts[ci as usize].op else {
+            return false;
+        };
+        if self.funcs[*cf as usize].name != "dx.op.createHandleFromBinding" {
+            return false;
+        }
+        let Some(&V::Const(bind)) = cargs.get(1) else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return false;
+        };
+        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            _ => None,
+        };
+        field(0) == Some(u64::from(SLOT_SHIFTS))
+            && field(2) == Some(u64::from(ROOT_CBV_SPACE))
+            && field(3) == Some(0)
+    }
+
     /// A conservative unsigned 32-bit upper bound on `v` (exact `u32::MAX`
     /// when unknown). Every bound here holds for every input bit pattern.
     fn max_u32(&self, bin_i32: Option<u32>, v: V, depth: u32) -> u32 {
@@ -726,6 +781,9 @@ impl Module {
         }
         if depth == 0 {
             return u32::MAX;
+        }
+        if self.is_slot_shifts_load(v) {
+            return SHIFT_STRUCTURE;
         }
         let V::Inst(idx) = v else {
             return u32::MAX;
@@ -750,8 +808,36 @@ impl Module {
                     if mx <= (u32::MAX >> shift) {
                         mx << shift
                     } else {
-                        u32::MAX
+                        u32::MAX << shift
                     }
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let ma = self.max_u32(bin_i32, *a, depth - 1);
+                let mb = self.max_u32(bin_i32, *b, depth - 1);
+                ma.checked_add(mb).unwrap_or(u32::MAX)
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let ma = self.max_u32(bin_i32, *a, depth - 1);
+                let mb = self.max_u32(bin_i32, *b, depth - 1);
+                ma.checked_mul(mb).unwrap_or(u32::MAX)
+            }
+            Op::Bin(Bin::UDiv, a, b) => {
+                if let Some((32, k)) = self.int_k(*b)
+                    && k != 0
+                {
+                    self.max_u32(bin_i32, *a, depth - 1) / (k as u32)
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Bin(Bin::URem, _, b) => {
+                if let Some((32, k)) = self.int_k(*b)
+                    && k != 0
+                {
+                    (k as u32) - 1
                 } else {
                     u32::MAX
                 }
@@ -1482,6 +1568,56 @@ impl Module {
                     && self.type_of(x) == ty
                 {
                     return Some(x);
+                }
+                // Wave 11A: unsigned 32-bit wrap & range folding via `max_u32`.
+                // Kills `icmp ult (add off, shift), shift` from `lower.rs::shifted()` whenever
+                // `max_u32(off) + max_u32(shift) <= u32::MAX` (plus constant-bounded `ult`/`ugt`).
+                if self.int_bits(self.type_of(a)) == Some(32)
+                    && matches!(p, pred::IULT | pred::IULE | pred::IUGT | pred::IUGE)
+                {
+                    if p == pred::IULT
+                        && let V::Inst(ai) = a
+                        && let Op::Bin(Bin::Add, x, y) = self.insts[ai as usize].op
+                        && (x == b || y == b)
+                    {
+                        let mx = u64::from(self.max_u32(sf.binary_i32, x, 6));
+                        let my = u64::from(self.max_u32(sf.binary_i32, y, 6));
+                        if mx + my <= u64::from(u32::MAX) {
+                            return Some(self.bool(false));
+                        }
+                    }
+                    if p == pred::IUGT
+                        && let V::Inst(bi) = b
+                        && let Op::Bin(Bin::Add, x, y) = self.insts[bi as usize].op
+                        && (x == a || y == a)
+                    {
+                        let mx = u64::from(self.max_u32(sf.binary_i32, x, 6));
+                        let my = u64::from(self.max_u32(sf.binary_i32, y, 6));
+                        if mx + my <= u64::from(u32::MAX) {
+                            return Some(self.bool(false));
+                        }
+                    }
+                    if let Some((32, k)) = self.int_k(b) {
+                        let ma = self.max_u32(sf.binary_i32, a, 6);
+                        let ku = k as u32;
+                        match p {
+                            pred::IULT if ma < ku => return Some(self.bool(true)),
+                            pred::IULE if ma <= ku => return Some(self.bool(true)),
+                            pred::IUGT if ma <= ku => return Some(self.bool(false)),
+                            pred::IUGE if ma < ku => return Some(self.bool(false)),
+                            _ => {}
+                        }
+                    } else if let Some((32, k)) = self.int_k(a) {
+                        let mb = self.max_u32(sf.binary_i32, b, 6);
+                        let ku = k as u32;
+                        match p {
+                            pred::IUGT if mb < ku => return Some(self.bool(true)),
+                            pred::IUGE if mb <= ku => return Some(self.bool(true)),
+                            pred::IULT if mb <= ku => return Some(self.bool(false)),
+                            pred::IULE if mb < ku => return Some(self.bool(false)),
+                            _ => {}
+                        }
+                    }
                 }
                 // Provably non-zero i32 compared against 0 (kills dead signed-zero FMax/FMin guards).
                 if p == pred::EQ || p == pred::NE {
@@ -5291,5 +5427,100 @@ mod tests {
         assert_eq!(oeq_count, 0, "Saturate(v_mul_legacy_f32) must drop fcmp oeq guards even for fdiv/Inf");
         assert_eq!(shl_count, 0, "lshr(shl(x, 24), 24) must fold to and(x, 255) and drop shl");
         assert_eq!(sel_count, 1, "only the final `select(is_one, y, x)` should remain (legacy_mul, FMax guard, and i1 not-select all elided)");
+    }
+
+    #[test]
+    fn wave11_slot_shifts_bounds_and_unsigned_add_wrap_elision() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_bind = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+        let bind_ty = m.func_ty(handle, vec![i32t, res_bind, i32t, i1t]);
+        let ann_ty = m.func_ty(handle, vec![i32t, handle, res_props]);
+        let load_ty = m.func_ty(res_ret_f32, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        let bin_i32_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let store_out_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+
+        let f_bind = m.function("dx.op.createHandleFromBinding", bind_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+        let f_bin = m.function("dx.op.binary.i32", bin_i32_ty, Some(Attr::ReadNone), false);
+        let f_out = m.function("dx.op.storeOutput.f32", store_out_ty, None, false);
+
+        let b0 = m.new_block();
+        let c0 = m.i32(0);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let c20 = m.i32(20);
+        let c_max_off = m.i32(0x7FFF_FFC0);
+        let slot_sh = m.i32(u32::from(SLOT_SHIFTS));
+        let slot_dat = m.i32(5);
+        let space = m.i32(ROOT_CBV_SPACE);
+        let srv_cls = m.i8(0);
+        let b_false = m.bool(false);
+        let undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let col0 = m.i8(0);
+
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_load = m.i32(139);
+        let op_umin = m.i32(40);
+        let op_out = m.i32(5);
+
+        let bind_sh = m.aggregate(res_bind, &[slot_sh, slot_sh, space, srv_cls]);
+        let bind_dat = m.aggregate(res_bind, &[slot_dat, slot_dat, c0, srv_cls]);
+        let props_buf = m.aggregate(res_props, &[c11, c0]);
+
+        let h_sh_r = m.call(b0, f_bind, vec![op_bind, bind_sh, slot_sh, b_false]);
+        let h_sh = m.call(b0, f_ann, vec![op_ann, h_sh_r, props_buf]);
+        let ld_sh = m.call(b0, f_load, vec![op_load, h_sh, c0, undef, mask1, c4]);
+        let sh_f = m.extract(b0, ld_sh, 0);
+        let shift = m.cast(b0, Cast::Bitcast, sh_f, i32t);
+
+        // `shifted(20, shift)` + `UMin(_, 0x7FFF_FFC0)` must eliminate BOTH the
+        // `icmp ult` + `select` wrap guard AND the trailing `UMin` clamp!
+        let biased = m.bin(b0, Bin::Add, c20, shift);
+        let wrapped = m.cmp(b0, pred::IULT, biased, shift);
+        let safe_off = m.select(b0, wrapped, c20, biased);
+        let clamped = m.call(b0, f_bin, vec![op_umin, safe_off, c_max_off]);
+
+        let h_dat_r = m.call(b0, f_bind, vec![op_bind, bind_dat, slot_dat, b_false]);
+        let h_dat = m.call(b0, f_ann, vec![op_ann, h_dat_r, props_buf]);
+        let ld_dat = m.call(b0, f_load, vec![op_load, h_dat, clamped, undef, mask1, c4]);
+        let val = m.extract(b0, ld_dat, 0);
+        m.call(b0, f_out, vec![op_out, c0, c0, col0, val]);
+        m.terminate(b0, Term::Ret);
+
+        m.optimise(ALL);
+
+        let sel_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count();
+        let umin_count = m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(
+                    &m.insts[i as usize].op,
+                    Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.binary.i32"
+                )
+            })
+            .count();
+        assert_eq!(sel_count, 0, "SLOT_SHIFTS <= 0x80 must prove add(20, shift) never wraps and drop select");
+        assert_eq!(umin_count, 0, "20 + 0x80 <= 0x7FFF_FFC0 must drop trailing UMin clamp");
     }
 }

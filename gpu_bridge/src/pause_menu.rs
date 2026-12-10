@@ -429,6 +429,28 @@ fn current_engine_preset_idx() -> Option<usize> {
     if ENGINE_ROWS.iter().all(|r| ov.get(r.key).is_none()) {
         return Some(0);
     }
+    let is_dev_ultra = ENGINE_ROWS.iter().all(|r| {
+        let want = match r.key {
+            "volumetrics_quality"
+            | "rt_directional_shadows"
+            | "rt_local_shadows"
+            | "directional_shadow_quality"
+            | "global_illumination_quality"
+            | "reflection_quality"
+            | "shadow_soft_shadows"
+            | "lighting_quality"
+            | "water_quality"
+            | "particle_quality" => Some(3.0),
+            "rt_dynamic_shadows" => Some(1.0),
+            "vrs_enabled" | "motion_blur" => Some(0.0),
+            "grass_lod" | "lod_scale" => Some(2.0),
+            _ => None,
+        };
+        eq(r.key, want)
+    });
+    if is_dev_ultra {
+        return Some(1);
+    }
     let is_high60 = ENGINE_ROWS.iter().all(|r| {
         let want = match r.key {
             "volumetrics_quality" => Some(1.0),
@@ -442,7 +464,7 @@ fn current_engine_preset_idx() -> Option<usize> {
         eq(r.key, want)
     });
     if is_high60 {
-        return Some(1);
+        return Some(2);
     }
     let is_maxfps = ENGINE_ROWS.iter().all(|r| {
         let want = match r.key {
@@ -464,7 +486,7 @@ fn current_engine_preset_idx() -> Option<usize> {
         eq(r.key, want)
     });
     if is_maxfps {
-        return Some(2);
+        return Some(3);
     }
     None
 }
@@ -657,15 +679,40 @@ fn step_item(st: &mut MenuState, item: Item, delta: i32) {
             mark_restart(st, "VSync");
         }
         Item::EnginePreset => {
-            // 0 = Series X Ultra (Title Defaults), 1 = High 60+ (Balanced), 2 = Max Raw FPS
+            // 0 = Series X Ultra (Default), 1 = Dev Ultra (Beyond Console), 2 = High 60+ (Balanced), 3 = Max Raw FPS
             let cur_idx = current_engine_preset_idx().unwrap_or(0);
-            let next_idx = ((cur_idx as i32 + delta).rem_euclid(3)) as usize;
+            let next_idx = ((cur_idx as i32 + delta).rem_euclid(4)) as usize;
             let (name, batch): (&str, Vec<(&str, Option<f64>)>) = match next_idx {
                 0 => (
                     "Series X Ultra (Default)",
                     ENGINE_ROWS.iter().map(|r| (r.key, None)).collect(),
                 ),
                 1 => (
+                    "Dev Ultra (Beyond Console)",
+                    ENGINE_ROWS
+                        .iter()
+                        .map(|r| {
+                            let v = match r.key {
+                                "volumetrics_quality"
+                                | "rt_directional_shadows"
+                                | "rt_local_shadows"
+                                | "directional_shadow_quality"
+                                | "global_illumination_quality"
+                                | "reflection_quality"
+                                | "shadow_soft_shadows"
+                                | "lighting_quality"
+                                | "water_quality"
+                                | "particle_quality" => Some(3.0),
+                                "rt_dynamic_shadows" => Some(1.0),
+                                "vrs_enabled" | "motion_blur" => Some(0.0),
+                                "grass_lod" | "lod_scale" => Some(2.0),
+                                _ => None,
+                            };
+                            (r.key, v)
+                        })
+                        .collect(),
+                ),
+                2 => (
                     "High 60+ (Balanced)",
                     ENGINE_ROWS
                         .iter()
@@ -951,8 +998,9 @@ fn item_display(st: &MenuState, item: Item) -> (&'static str, String, &'static s
         Item::EnginePreset => {
             let lbl = match current_engine_preset_idx() {
                 Some(0) => "Series X Ultra (Default)",
-                Some(1) => "High 60+ (Balanced)",
-                Some(2) => "Max Raw FPS",
+                Some(1) => "Dev Ultra (Beyond Console)",
+                Some(2) => "High 60+ (Balanced)",
+                Some(3) => "Max Raw FPS",
                 _ => "Custom",
             };
             let (tag, tone) = if crate::rage_settings::is_live() {
