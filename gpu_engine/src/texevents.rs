@@ -1082,7 +1082,36 @@ impl Queue {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+/// Timestamp (`host::now_ms`) of the last texture upload arena cut; used by
+/// [`trim_idle`] to release the 32 MiB upload arena once streaming goes quiet.
+static LAST_UPLOAD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Releases the idle 32 MiB texture upload arena after 10 s of quiet when no
+/// pending uploads remain, reclaiming 32 MiB of System RAM.
+pub(crate) fn trim_idle() {
+    let last = LAST_UPLOAD_MS.load(Relaxed);
+    if last == 0 {
+        return;
+    }
+    if crate::host::now_ms().saturating_sub(last) < 10_000 {
+        return;
+    }
+    let dropped = {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(q) = g.as_mut() else { return };
+        if !q.uploads.is_empty() || !q.objects.is_empty() {
+            return;
+        }
+        q.arena.take()
+    };
+    if let Some(a) = dropped {
+        tracing::debug!(mb = ARENA >> 20, "texevents: released idle upload arena");
+        crate::host::reap_now(ARENA as usize, a.buffer);
+    }
+}
+
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    LAST_UPLOAD_MS.store(crate::host::now_ms(), Relaxed);
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);

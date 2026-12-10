@@ -1250,15 +1250,15 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    const NORMAL_MS: u64 = 5_000;
+    const MODERATE_MS: u64 = 3_000;
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
         return NORMAL_MS;
     };
     if avail < 2 * GIB {
         HIGH_MS
-    } else if avail < 4 * GIB {
+    } else if avail < 8 * GIB {
         MODERATE_MS
     } else {
         NORMAL_MS
@@ -1306,7 +1306,10 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::shadow::trim_staging();
     crate::heapfeed::trim_staging();
+    crate::pieces::trim_idle();
+    crate::texevents::trim_idle();
     crate::gpu_detile::trim_idle();
+    crate::allocators::trim_idle();
     trim_spare();
     crate::pipeline::trim_idle_dxil();
     SWEEP_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -11693,6 +11696,7 @@ impl Host {
                 // this submission's fence. Because `signal_copies_if_needed()`
                 // already signalled `copy_fence` ahead of prep, completed copies
                 // hit `GetCompletedValue() >= value` with zero GPU queue wait.
+                crate::heapfeed::flush_rebar();
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
@@ -11757,6 +11761,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
+        crate::heapfeed::flush_rebar();
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
         for (i, group) in groups.iter().enumerate() {
@@ -15509,16 +15514,17 @@ impl Meter {
                     SMALL_DETAIL[i].swap(0, Ordering::Relaxed) as f64 / (pf * 1000.0)
                 });
                 let (views_len, views_free, shapes_len) = crate::descriptor::views_summary();
+                let hud_ram_gb = private_resident() as f64 / (1u64 << 30) as f64;
                 tracing::info!(
                     "preparing breakdown (ms/frame): ask_once={:.2} steps={:.2} preludes={:.2} flush={:.2} \
                      snapshots={:.2} tex_send={:.2} small_send={:.2} card_before={:.2} signal={:.2} | \
                      copy_scatter: {:.1} dispatches ({:.0} copies), {:.0} dma (heap={:.0} obj={:.0} taken={:.0} pieces={:.0}) | \
                      small_detail: drain={:.2} runs={:.2} list={:.2} rec={:.2} exec={:.2} rb_ret={:.2} sparse={:.2} | \
-                     views: list={} free={} shapes={}",
+                     views: list={} free={} shapes={} | hud_ram={:.2}G",
                     s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8],
                     sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6],
                     sd[0], sd[1], sd[2], sd[3], sd[4], sd[5], sd[6],
-                    views_len, views_free, shapes_len,
+                    views_len, views_free, shapes_len, hud_ram_gb,
                 );
             }
             crate::cardzones::report();
@@ -16595,6 +16601,81 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Like [`Host::uav_buffer_in_heap`], backed by `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// (ReBAR CPU-mapped VRAM) and persistently mapped so CPU announcements in
+    /// `crate::heapfeed` write straight into VRAM with zero staging arenas,
+    /// zero scatter-copy dispatches, and zero cross-queue copy waits.
+    ///
+    /// Opt-in (`FOXHUNT_REBAR_HEAPFEED=1`, default OFF): live A/B profiling on
+    /// RTX 5090 showed that while ReBAR cuts `small_send` by 0.63 ms/frame and
+    /// RAM by ~230 MiB, NVIDIA's BAR1 `GPU_UPLOAD` UAV coherency slowed
+    /// `compute 6d7fe7745ab9c6d8` from 0.356 ms to 1.585 ms (+0.69 ms total GPU,
+    /// -2.3 FPS). Kept opt-in for AMD SAM/ReBAR cards and CPU-bound testing.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_gpu_upload_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let enabled = std::env::var("FOXHUNT_REBAR_HEAPFEED")
+            .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false);
+        if !enabled {
+            return None;
+        }
+        // Only place the multi-hundred-MB fed graphics heap in ReBAR VRAM on GPUs with >= 10 GiB budget.
+        let budget = self.video_memory().map_or(0, |[b, ..]| b);
+        if budget < (10u64 << 30) {
+            return None;
+        }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: plain feature query.
+        let ok = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok();
+        if !ok || !options.GPUUploadHeapSupported.as_bool() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(h) => h,
+            None => {
+                tracing::debug!(size_mb = size >> 20, "rebar heapfeed: GPU_UPLOAD heap refused, falling back to DEFAULT");
+                return None;
+            }
+        };
+        let Some(buffer) = self.uav_buffer_from(&heap, 0, size) else {
+            return None;
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: persistently mapping a GPU_UPLOAD placed buffer for CPU WC writes.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+            return None;
+        }
+        crate::made::at("card buffer (ReBAR GPU_UPLOAD)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        note_buffer("unordered access, ReBAR GPU_UPLOAD heap", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of

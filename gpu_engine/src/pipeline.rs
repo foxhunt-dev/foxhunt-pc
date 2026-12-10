@@ -163,7 +163,8 @@ static LAST_DXIL_TRIM_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// `shader_cache` inside [`Shader::dxil`].
 pub(crate) fn trim_idle_dxil() {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_MS: u64 = 15_000;
+    const QUIET_MS: u64 = 2_000;
+    const TRIM_INTERVAL_MS: u64 = 15_000;
     if make::waiting() != 0 {
         return;
     }
@@ -172,11 +173,11 @@ pub(crate) fn trim_idle_dxil() {
     }
     let now = crate::host::now_ms();
     let last_use = LAST_DXIL_USE_MS.load(Relaxed);
-    if last_use == 0 || now.saturating_sub(last_use) < IDLE_MS {
+    if last_use == 0 || now.saturating_sub(last_use) < QUIET_MS {
         return;
     }
     let last_trim = LAST_DXIL_TRIM_MS.load(Relaxed);
-    if now.saturating_sub(last_trim) < IDLE_MS {
+    if now.saturating_sub(last_trim) < TRIM_INTERVAL_MS {
         return;
     }
     LAST_DXIL_TRIM_MS.store(now, Relaxed);

@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -215,12 +215,12 @@ impl HeapBatch {
     }
 }
 
-/// Releases idle staging arenas above 64 MiB (4 × 16 MiB) once they have sat
-/// unused for 180 submissions, offloading COM Release to `foxhunt-reaper`.
+/// Releases idle staging arenas above 16 MiB (1 × 16 MiB) once they have sat
+/// unused for 60 submissions, offloading COM Release to `foxhunt-reaper`.
 pub(crate) fn trim_staging() {
     let freed = {
         let mut feed = FEED.lock().unwrap_or_else(|e| e.into_inner());
-        feed.staging.trim_idle(4, 180)
+        feed.staging.trim_idle(1, 60)
     };
     if !freed.is_empty() {
         let count = freed.len();
@@ -349,6 +349,60 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Zero-copy ReBAR `GPU_UPLOAD` persistent write-combined mapping for the fed
+/// graphics heap (`0` when using classic `DEFAULT` + `copy_scatter`). Set once
+/// before `RANGE` is published in [`fill`].
+static REBAR_PTR: AtomicUsize = AtomicUsize::new(0);
+
+/// True when any thread has written directly to `REBAR_PTR` since the last
+/// [`flush_rebar`] ahead of a GPU submission.
+static REBAR_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Number of title threads currently executing a direct memcpy into `REBAR_PTR`.
+static REBAR_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// Lock-free-read mirror of `Feed::cards_own` so ReBAR direct writes never
+/// contend on `FEED`.
+static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+struct RebarInFlightGuard;
+
+impl Drop for RebarInFlightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+        REBAR_DIRTY.store(true, Ordering::Release);
+        REBAR_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Waits for any in-flight CPU direct writes to the ReBAR `GPU_UPLOAD` fed heap
+/// to complete and flushes write-combining buffers before `ExecuteCommandLists`.
+#[inline]
+pub(crate) fn flush_rebar() {
+    if REBAR_PTR.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut spins = 0u32;
+    while REBAR_IN_FLIGHT.load(Ordering::Acquire) != 0 {
+        if spins < 256 {
+            std::hint::spin_loop();
+            spins += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    if REBAR_DIRTY.swap(false, Ordering::AcqRel) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+    }
+}
+
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -471,6 +525,34 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let rebar_ptr = shadow.rebar_ptr();
+    #[cfg(feature = "diagnostics")]
+    let use_rebar = !rebar_ptr.is_null() && !check_on();
+    #[cfg(not(feature = "diagnostics"))]
+    let use_rebar = !rebar_ptr.is_null();
+    if use_rebar {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        take(start, rebar_ptr, end - start);
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        // (Before the range: a caller that finds the range finds the copy and ReBAR pointer.)
+        let _ = FED.set(shadow.clone());
+        REBAR_PTR.store(rebar_ptr as usize, Ordering::Release);
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: zero-copy ReBAR GPU_UPLOAD buffer in VRAM — CPU writes directly \
+             at title announcements, bypassing staging arenas and copy-queue scatter dispatches"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -592,9 +674,53 @@ pub fn written(address: usize, len: usize, event: Event) {
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    // Load `stop` first (Acquire) so `start` and `REBAR_PTR` published before
+    // `RANGE[1]` in `fill()` are guaranteed visible when `stop != 0`.
+    let stop = RANGE[1].load(Ordering::Acquire) as usize;
+    let start = RANGE[0].load(Ordering::Acquire) as usize;
     if stop != 0 && (address >= stop || end <= start) {
         return;
+    }
+    // Zero-copy ReBAR GPU_UPLOAD fast path: copy directly into persistent
+    // write-combined VRAM without touching `FEED`, staging arenas, or copy queue.
+    if stop != 0 {
+        let rebar = REBAR_PTR.load(Ordering::Acquire);
+        if rebar != 0 {
+            let from = address.max(start);
+            let to = end.min(stop);
+            if from >= to {
+                return;
+            }
+            REBAR_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+            let _guard = RebarInFlightGuard;
+            let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+            let overlaps_own = !own.is_empty() && {
+                let i = own.partition_point(|&(_, b)| b <= from);
+                own.get(i).is_some_and(|&(a, _)| a < to)
+            };
+            if !overlaps_own {
+                let dst = (rebar + (from - start)) as *mut u8;
+                take(from, dst, to - from);
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, (to - from) as u64);
+            } else {
+                let pieces = outside(from, to, &own);
+                let mut kept = 0;
+                for (a, b) in pieces {
+                    let dst = (rebar + (a - start)) as *mut u8;
+                    take(a, dst, b - a);
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                }
+                let passed = to - from;
+                if kept < passed {
+                    count(REFUSED, 1);
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+            }
+            return;
+        }
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -765,6 +891,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
     feed().cards_own = joined;
 }
 

@@ -608,7 +608,36 @@ fn make_upload(want: Want) -> Option<Made> {
 /// made with the new memory, which replaces the current buffer only if that
 /// still lacks room (another cut may have made one meanwhile; the spare is
 /// let go after the lock).
+/// Timestamp (`host::now_ms`) of the last upload arena cut; used by [`trim_idle`]
+/// to release the 32 MiB upload arena once streaming goes quiet.
+static LAST_UPLOAD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Releases the idle 32 MiB upload arena after 10 s of quiet so streaming
+/// upload memory does not stay resident in System RAM indefinitely.
+pub(crate) fn trim_idle() {
+    let last = LAST_UPLOAD_MS.load(Relaxed);
+    if last == 0 {
+        return;
+    }
+    if crate::host::now_ms().saturating_sub(last) < 10_000 {
+        return;
+    }
+    let dropped = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        if !s.copies.is_empty() {
+            return;
+        }
+        s.upload.take()
+    };
+    if let Some(u) = dropped {
+        tracing::debug!(mb = UPLOAD >> 20, "pieces: released idle upload arena");
+        crate::host::reap_now(UPLOAD as usize, u.buffer);
+    }
+}
+
 fn upload(len: u64) -> Option<Cut> {
+    LAST_UPLOAD_MS.store(crate::host::now_ms(), Relaxed);
     let want = {
         let mut g = state();
         match g.get_or_insert_with(State::default).cut(len, None) {

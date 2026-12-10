@@ -294,6 +294,26 @@ pub(crate) fn sent_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
+/// Trims excess idle command allocators from `FREE` (keeping at most 16 DIRECT
+/// and 6 COPY allocators) so post-load / streaming bursts do not pin hundreds of
+/// megabytes of D3D12 driver command-allocator memory indefinitely.
+pub(crate) fn trim_idle() {
+    const KEEP: [usize; 2] = [16, 6];
+    let mut dropped: Vec<Arc<Pooled>> = Vec::new();
+    {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for kind in 0..2 {
+            if free[kind].len() > KEEP[kind] {
+                dropped.extend(free[kind].drain(KEEP[kind]..));
+            }
+        }
+    }
+    if !dropped.is_empty() {
+        tracing::debug!(count = dropped.len(), "allocators: trimmed excess idle command allocators");
+        crate::host::reap_now(0, dropped);
+    }
+}
+
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {

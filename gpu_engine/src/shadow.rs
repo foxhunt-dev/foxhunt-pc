@@ -2052,16 +2052,30 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let h = host()?;
+        let (buffer, heap, rebar_data) =
+            if let Some((buf, hp, ptr)) = h.uav_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size) {
+                (buf, hp, ptr)
+            } else {
+                let (buf, hp) = h.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+                (buf, hp, std::ptr::null_mut())
+            };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.rebar_data = rebar_data;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Persistent ReBAR `GPU_UPLOAD` CPU write pointer, or null when backed by `DEFAULT` VRAM.
+    #[inline]
+    pub(crate) fn rebar_ptr(&self) -> *mut u8 {
+        self.rebar_data
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -3799,12 +3813,12 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Releases idle upload arenas above 64 MiB (4 × 16 MiB) once they have sat
-/// unused for 180 submissions, offloading COM Release to `foxhunt-reaper`.
+/// Releases idle upload arenas above 16 MiB (1 × 16 MiB) once they have sat
+/// unused for 60 submissions, offloading COM Release to `foxhunt-reaper`.
 pub(crate) fn trim_staging() {
     let freed = {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        sends.staging.trim_idle(4, 180)
+        sends.staging.trim_idle(1, 60)
     };
     if !freed.is_empty() {
         let count = freed.len();
