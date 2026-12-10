@@ -1784,47 +1784,59 @@ fn table_constants(
     // behind a wait for every earlier store; or, inside a piece no program
     // writes, read on the CPU from its system copy.
     let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
+        let dbg = tracing::enabled!(tracing::Level::DEBUG);
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
-            if address.is_multiple_of(256) {
+            if dbg && address.is_multiple_of(256) {
                 crate::host::CARD_CONSTANTS[7].fetch_add(1, Ordering::Relaxed);
             }
             // Inside a piece: its system copy's bytes, read on the CPU with
             // no copy on the card where no program writes the piece
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
-                crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
+                if dbg {
+                    crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(at) = piece_constants(list, address, size) {
-                    crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
+                    if dbg {
+                        crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
+                    }
                     return Some(at);
                 }
             }
-            crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
+            if dbg {
+                crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
+            }
             "not on 256 bytes of the host buffer"
         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
-            crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
+            if dbg {
+                crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
+            }
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
-            crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
+            if dbg {
+                crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
+            }
             return Some(Constants::At(shadow.buffer.clone(), offset));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
-        // The first copies in each 64 KiB of title memory, named: what the
-        // title keeps there says what would let the view be bound.
-        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-        let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
-            named.push(address >> 16);
-            tracing::debug!(
-                "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
-                 the copy of {start:#x}+{len:#x}",
-                address - start,
-            );
+        if dbg {
+            // The first copies in each 64 KiB of title memory, named: what the
+            // title keeps there says what would let the view be bound.
+            static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let (start, len) = shadow.span();
+            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            if named.len() < 32 && !named.contains(&(address >> 16)) {
+                named.push(address >> 16);
+                tracing::debug!(
+                    "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
+                     the copy of {start:#x}+{len:#x}",
+                    address - start,
+                );
+            }
         }
-        drop(named);
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
@@ -2378,7 +2390,11 @@ impl Sent {
             }
             had.words.copy_range(first, &values[first..=last]);
             add(N::RootConstants, 1);
-            list.cmd_set_root_consts(compute, param, &values[first..=last], first as u32);
+            if first == last {
+                list.cmd_set_root_const(compute, param, values[first], first as u32);
+            } else {
+                list.cmd_set_root_consts(compute, param, &values[first..=last], first as u32);
+            }
             return;
         }
         had.kind = Arg::Constants as u8;
@@ -5849,12 +5865,23 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
-            built.found.clear();
+            let bit_words = built.words.len().div_ceil(64);
             if from_before {
-                built.found.resize(built.words.len().div_ceil(64), 0);
+                if built.found.len() == bit_words {
+                    built.found.fill(0);
+                } else {
+                    built.found.clear();
+                    built.found.resize(bit_words, 0);
+                }
+            } else {
+                built.found.clear();
             }
-            built.owing.clear();
-            built.owing.resize(built.words.len().div_ceil(64), 0);
+            if built.owing.len() == bit_words {
+                built.owing.fill(0);
+            } else {
+                built.owing.clear();
+                built.owing.resize(bit_words, 0);
+            }
             built.owed = 0;
             for i in 0..built.entries.len() {
                 let (e, prev_entry) = if same_layout {

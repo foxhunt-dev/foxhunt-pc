@@ -35,6 +35,7 @@ static OPT_LIST_REUSE: AtomicU8 = AtomicU8::new(UNSET);
 static OPT_RELEASE_HELD: AtomicU8 = AtomicU8::new(UNSET);
 static OPT_DEFERRED_MERGE: AtomicU8 = AtomicU8::new(UNSET);
 static OPT_PARALLEL_REPLAY: AtomicU8 = AtomicU8::new(UNSET);
+static OPT_REPLAY_BG: AtomicU8 = AtomicU8::new(UNSET);
 
 #[inline]
 pub fn fast_heap_tables() -> bool {
@@ -118,6 +119,24 @@ pub fn opt_parallel_replay() -> bool {
         "FOXHUNT_PARALLEL_REPLAY",
         "parallel multi-threaded deferred command-stream replay",
     )
+}
+
+/// Opt-in: pin parallel `CmdStream` replay workers onto the complement CPU cluster
+/// (e.g. CCD1 on dual-CCD X3D CPUs) (`FOXHUNT_REPLAY_BG=1`, default **OFF**).
+/// Default keeps replay workers pinned to the frame cluster (CCD0 3D V-Cache)
+/// because RAGE's 8 render workers write `CmdStream` arenas hot in CCD0 L3.
+#[inline]
+pub fn opt_replay_bg() -> bool {
+    let v = OPT_REPLAY_BG.load(Ordering::Relaxed);
+    if v != UNSET {
+        return v == ON;
+    }
+    let on = std::env::var_os("FOXHUNT_REPLAY_BG")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+    let encoded = if on { ON } else { OFF };
+    let _ = OPT_REPLAY_BG.compare_exchange(UNSET, encoded, Ordering::AcqRel, Ordering::Relaxed);
+    tracing::info!(on, "perf: isolate CmdStream replay workers on complement cluster (FOXHUNT_REPLAY_BG)");
+    OPT_REPLAY_BG.load(Ordering::Relaxed) == ON
 }
 
 /// Target op count per parallel replay chunk (`FOXHUNT_REPLAY_CHUNK_OPS`, default `1200`).

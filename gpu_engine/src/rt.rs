@@ -2036,7 +2036,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
-    let mut jobs = Vec::new();
+    let mut jobs = Vec::with_capacity(count as usize);
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
@@ -2437,8 +2437,46 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
+/// Per-thread 64-slot direct-mapped cache for TLAS `GetRaytracingAccelerationStructurePrebuildInfo`.
+/// For top-level structures, prebuild sizes depend strictly on `(flags, count)`.
+fn cached_tlas_prebuild(
+    ready: &Ready,
+    flags: u32,
+    count: u32,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    const SLOTS: usize = 64;
+    #[derive(Clone, Copy, Default)]
+    struct Entry {
+        key: u64, // (flags as u64) << 32 | count as u64 | (1 << 63)
+        info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<[Entry; SLOTS]> =
+            std::cell::RefCell::new([Entry::default(); SLOTS]);
+    }
+    let key = (1u64 << 63) | (u64::from(flags) << 32) | u64::from(count);
+    let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+    CACHE.with(|c| {
+        let mut table = c.borrow_mut();
+        if table[idx].key == key {
+            return table[idx].info;
+        }
+        let instances = if count > 0 { ready.empty_gpu } else { 0 };
+        let inputs = host_inputs(true, flags, count, &[], instances);
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        table[idx] = Entry { key, info };
+        info
+    })
+}
+
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    if job.top {
+        job.info = cached_tlas_prebuild(ready, job.flags & !0x20, job.count);
+        return;
+    }
     // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
@@ -2451,8 +2489,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let inputs = host_inputs(false, job.flags & !0x20, job.count, &geometries, 0);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
@@ -2650,19 +2687,29 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
     let stand_in = ready.empty_gpu;
+    thread_local! {
+        static PREBUILD_GEOMS: std::cell::RefCell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
-        if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+        if h.top {
+            let info = cached_tlas_prebuild(ready, h.flags, h.count);
+            return Ok((true, Some(h.count), info));
+        }
+        PREBUILD_GEOMS.with(|cell| {
+            let mut geometries = cell.borrow_mut();
+            geometries.clear();
+            let n = u64::from(h.count.min(MOST_GEOMETRIES));
+            geometries.reserve(n as usize);
+            for i in 0..n {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
-        }
-        let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        Ok((h.top, h.top.then_some(h.count), info))
+            let inputs = host_inputs(false, h.flags, h.count, &geometries, 0);
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            Ok((false, None, info))
+        })
     });
     match sized {
         Ok((top, top_count, info)) => {
@@ -3085,9 +3132,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
-            let mapped = map()
+            // buffer and address, its range of a slab): read-lock only before `Lease::take`.
+            let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
                 .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));

@@ -1246,19 +1246,19 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
-/// shadows), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
+/// shadows), scaled down when free physical RAM is low. Never returns less
+/// than 2,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 5_000;
+    const NORMAL_MS: u64 = 4_000;
     const MODERATE_MS: u64 = 3_000;
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
         return NORMAL_MS;
     };
-    if avail < 2 * GIB {
+    if avail < 4 * GIB {
         HIGH_MS
-    } else if avail < 8 * GIB {
+    } else if avail < 12 * GIB {
         MODERATE_MS
     } else {
         NORMAL_MS
@@ -7996,18 +7996,22 @@ impl Host {
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<(crate::allocators::Lease, CopyCmd)> {
-        let finished = FINISHED.load(Ordering::Acquire);
+        // Reclaim copy-queue allocators directly against `copy_fence` (which
+        // finishes in <0.1 ms) instead of waiting for an entire graphics frame's
+        // `FINISHED` fence (~16 ms).
+        // SAFETY: a plain query of our copy queue's fence.
+        let copy_done = unsafe { self.copy_fence.GetCompletedValue() };
         let mut dropped_leases = Vec::new();
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back
+            // Those whose copy fence has completed give their allocators back
             // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= copy_done) {
                 if let Some(l) = lease.take() {
                     dropped_leases.push(l);
                 }
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            pool.iter().position(|(n, ..)| *n <= copy_done).map(|i| pool.swap_remove(i).2)
         };
         drop(dropped_leases);
         let cmd = match kept {
@@ -8496,7 +8500,8 @@ impl Host {
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
-                keep_copy(number, lease, copy_cmd);
+                let copy_val = self.copy_sent.load(Ordering::Relaxed) + 1;
+                keep_copy(copy_val, lease, copy_cmd);
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8536,7 +8541,8 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            keep_copy(number, lease, copy_cmd);
+            let copy_val = self.copy_sent.load(Ordering::Relaxed) + 1;
+            keep_copy(copy_val, lease, copy_cmd);
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8630,7 +8636,8 @@ impl Host {
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
-                keep_copy(number, lease, copy_cmd);
+                let copy_val = self.copy_sent.load(Ordering::Relaxed) + 1;
+                keep_copy(copy_val, lease, copy_cmd);
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8661,7 +8668,8 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            keep_copy(number, lease, copy_cmd);
+            let copy_val = self.copy_sent.load(Ordering::Relaxed) + 1;
+            keep_copy(copy_val, lease, copy_cmd);
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -10960,6 +10968,11 @@ impl Host {
         if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
             return;
         }
+        // `sends_at` is only consulted by `compute_lists()`. Skip the extra
+        // mid-submission graphics-queue `Signal()` when compute is idle.
+        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) == 0 {
+            return;
+        }
         match self.signal(submitted, crate::queues::GRAPHICS) {
             Ok(value) => self.sends_at.store(value, Ordering::Release),
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
@@ -12086,9 +12099,15 @@ impl Host {
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
-        // flights they need. (Every signal of a host queue is made under the
-        // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        // flights they need. When no compute-queue work has ever been
+        // submitted (the common 8-worker graphics-only case), skip building
+        // `Touch` and scanning cross-queue flights completely; if a compute
+        // submission ever arrives later, `across()` treats `touch: None`
+        // conservatively (`shared = fence`).
+        let need_touch = late
+            && (queue != crate::queues::GRAPHICS
+                || self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0);
+        let touch = need_touch.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);

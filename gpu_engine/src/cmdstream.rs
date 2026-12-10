@@ -140,6 +140,24 @@ struct EnhancedArgs {
 }
 
 #[derive(Clone, Copy)]
+struct ClearRtvArgs {
+    rtv_idx: u32,
+    color: [f32; 4],
+    rect_start: u32,
+    rect_count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ClearDsvArgs {
+    dsv_idx: u32,
+    flags: i32,
+    depth: f32,
+    stencil: u8,
+    rect_start: u32,
+    rect_count: u32,
+}
+
+#[derive(Clone, Copy)]
 enum CmdOp {
     SetDescriptorHeaps {
         h0: u32,
@@ -220,20 +238,8 @@ enum CmdOp {
         z: u32,
     },
     ExecuteIndirect(u32),
-    ClearRtv {
-        rtv_idx: u32,
-        color: [f32; 4],
-        rect_start: u32,
-        rect_count: u32,
-    },
-    ClearDsv {
-        dsv_idx: u32,
-        flags: i32,
-        depth: f32,
-        stencil: u8,
-        rect_start: u32,
-        rect_count: u32,
-    },
+    ClearRtv(u32),
+    ClearDsv(u32),
     CopyBufferRegion(u32),
     CopyResource {
         dst: u32,
@@ -270,6 +276,8 @@ enum CmdOp {
     },
 }
 
+const _: () = assert!(std::mem::size_of::<CmdOp>() <= 24);
+
 /// Reusable per-`HostList` recorded command stream.
 #[derive(Default)]
 pub(crate) struct CmdStream {
@@ -288,6 +296,8 @@ pub(crate) struct CmdStream {
     rects: Vec<RECT>,
     rtvs: Vec<RtvSpec>,
     dsvs: Vec<DsvSpec>,
+    clear_rtvs: Vec<ClearRtvArgs>,
+    clear_dsvs: Vec<ClearDsvArgs>,
     legacy_barriers: Vec<LegacyBarrier>,
     enh_args: Vec<EnhancedArgs>,
     enh_globals: Vec<crate::barriers::Global>,
@@ -349,8 +359,8 @@ impl CmdStream {
                 | CmdOp::Dispatch { .. }
                 | CmdOp::DispatchMesh { .. }
                 | CmdOp::ExecuteIndirect(_)
-                | CmdOp::ClearRtv { .. }
-                | CmdOp::ClearDsv { .. }
+                | CmdOp::ClearRtv(_)
+                | CmdOp::ClearDsv(_)
                 | CmdOp::CopyBufferRegion(_)
                 | CmdOp::CopyResource { .. }
                 | CmdOp::CopyTextureRegion(_)
@@ -376,6 +386,8 @@ impl CmdStream {
         self.rects.clear();
         self.rtvs.clear();
         self.dsvs.clear();
+        self.clear_rtvs.clear();
+        self.clear_dsvs.clear();
         self.legacy_barriers.clear();
         self.enh_args.clear();
         self.enh_globals.clear();
@@ -577,7 +589,9 @@ impl CmdStream {
             }
             _ => (0, 0),
         };
-        self.ops.push(CmdOp::ClearRtv { rtv_idx, color, rect_start, rect_count });
+        let idx = self.clear_rtvs.len() as u32;
+        self.clear_rtvs.push(ClearRtvArgs { rtv_idx, color, rect_start, rect_count });
+        self.ops.push(CmdOp::ClearRtv(idx));
     }
 
     pub(crate) fn clear_dsv(
@@ -600,7 +614,8 @@ impl CmdStream {
             }
             _ => (0, 0),
         };
-        self.ops.push(CmdOp::ClearDsv {
+        let idx = self.clear_dsvs.len() as u32;
+        self.clear_dsvs.push(ClearDsvArgs {
             dsv_idx,
             flags: flags.0,
             depth,
@@ -608,6 +623,7 @@ impl CmdStream {
             rect_start,
             rect_count,
         });
+        self.ops.push(CmdOp::ClearDsv(idx));
     }
 
     pub(crate) fn copy_buffer_region(
@@ -1012,22 +1028,24 @@ impl CmdStream {
                         );
                     }
                 }
-                CmdOp::ClearRtv { rtv_idx, color, rect_start, rect_count } => {
-                    let spec = &self.rtvs[rtv_idx as usize];
+                CmdOp::ClearRtv(idx) => {
+                    let a = self.clear_rtvs[idx as usize];
+                    let spec = &self.rtvs[a.rtv_idx as usize];
                     let rtv = host.rtv(0, Some(&self.resources[spec.res as usize]), spec.desc.as_ref());
-                    let rects = (rect_count > 0)
-                        .then(|| &self.rects[rect_start as usize..(rect_start + rect_count) as usize]);
+                    let rects = (a.rect_count > 0)
+                        .then(|| &self.rects[a.rect_start as usize..(a.rect_start + a.rect_count) as usize]);
                     // SAFETY: open list; fresh RTV on this thread's target heap.
-                    unsafe { list.ClearRenderTargetView(rtv, &color, rects) };
+                    unsafe { list.ClearRenderTargetView(rtv, &a.color, rects) };
                 }
-                CmdOp::ClearDsv { dsv_idx, flags, depth, stencil, rect_start, rect_count } => {
-                    let spec = &self.dsvs[dsv_idx as usize];
+                CmdOp::ClearDsv(idx) => {
+                    let a = self.clear_dsvs[idx as usize];
+                    let spec = &self.dsvs[a.dsv_idx as usize];
                     let dsv = host.dsv(&self.resources[spec.res as usize], spec.desc.as_ref());
-                    let rects = (rect_count > 0)
-                        .then(|| &self.rects[rect_start as usize..(rect_start + rect_count) as usize]);
+                    let rects = (a.rect_count > 0)
+                        .then(|| &self.rects[a.rect_start as usize..(a.rect_start + a.rect_count) as usize]);
                     // SAFETY: open list; fresh DSV on this thread's target heap.
                     unsafe {
-                        list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags), depth, stencil, rects);
+                        list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(a.flags), a.depth, a.stencil, rects);
                     }
                 }
                 CmdOp::CopyBufferRegion(idx) => {
@@ -1364,10 +1382,14 @@ impl ReplayPool {
         let pool = Self::global();
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
+            let pin_bg = crate::perf_flags::opt_replay_bg();
             for idx in 0..REPLAY_WORKERS {
                 let _ = std::thread::Builder::new()
                     .name(format!("foxhunt-replay-{idx}"))
                     .spawn(move || {
+                        if pin_bg {
+                            crate::host::background_thread();
+                        }
                         loop {
                             let task = {
                                 let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
