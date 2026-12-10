@@ -88,7 +88,7 @@ pub fn probe_primary_gpu() -> Result<GpuInfo, String> {
             .is_ok()
             && opts1.WaveLaneCountMax > 0
         {
-            opts1.WaveLaneCountMax
+            crate::host::select_shader_wave(opts1.WaveLaneCountMin, opts1.WaveLaneCountMax)
         } else {
             32
         };
