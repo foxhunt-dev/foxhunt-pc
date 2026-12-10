@@ -1502,6 +1502,9 @@ HRESULT __stdcall ys_pc_input_create(void** out_input) {
 LONG WINAPI pc_vectored_exception_logger(EXCEPTION_POINTERS* ep) {
     if (ep && ep->ExceptionRecord) {
         const DWORD code = ep->ExceptionRecord->ExceptionCode;
+        if (code == EXCEPTION_ILLEGAL_INSTRUCTION && ys_gpu_emulate_console_insn(ep) != 0) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if (code == EXCEPTION_BREAKPOINT || code == EXCEPTION_ACCESS_VIOLATION
             || code == EXCEPTION_ILLEGAL_INSTRUCTION || code == 0xC0000374u) {
             pc_unhandled_exception_filter(ep);
@@ -1567,6 +1570,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
             AddVectoredExceptionHandler(1, &pc_vectored_exception_logger);
             SetUnhandledExceptionFilter(&pc_unhandled_exception_filter);
             const uint32_t ll_hooks = pc_platform_hook_host_loadlibrary(host, hinst);
+            const uint32_t patched_insns = ys_gpu_patch_console_insns(g_host_base);
             ys_gpu_set_frame_thread_mask(pc_platform_fast_core_mask());
             // Install all 55 native GPU performance .recomp hooks + 4 DXR BVH IAT hooks first,
             // then install non-overlapping RagePcHooks.
@@ -1592,8 +1596,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
             const uint32_t n_rage_hooks = RagePcHooks::instance().install_all(*disp, g_host_base);
             YsGpuPerfStats gp{};
             ys_gpu_perf_stats(&gp);
-            boot_logf("[BOOT] Discovered %zu .recomp trampolines; installed %u GPU perf + %u RAGE hooks (%u total); DXR BVH=%u; Prompts=%u; %u LoadLibrary IAT hooks",
-                      disp->discovered_slot_count(), n_gpu_hooks, n_rage_hooks, n_gpu_hooks + n_rage_hooks, gp.bvh_hooked, prompt_hooked, ll_hooks);
+            boot_logf("[BOOT] Discovered %zu .recomp trampolines; installed %u GPU perf + %u RAGE hooks (%u total); ConsoleInsn=%u; DXR BVH=%u; Prompts=%u; %u LoadLibrary IAT hooks",
+                      disp->discovered_slot_count(), n_gpu_hooks, n_rage_hooks, n_gpu_hooks + n_rage_hooks, patched_insns, gp.bvh_hooked, prompt_hooked, ll_hooks);
             boot_logf("[BOOT] Hotkeys: F10 or L1+R1+Options=Settings Menu (Live + Save&Restart) | F3=HUD | F8=Mouse-Look | F6=Waypoint Warp | F9=Spot | F11=Tour");
             g_hooks = std::move(disp);
         }

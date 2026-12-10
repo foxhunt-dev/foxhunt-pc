@@ -346,6 +346,35 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// Attempts to emulate an AMD/Zen 2 console instruction (`clzero`, `rdpru`,
+/// `rdpid`, `monitorx`/`mwaitx`, `clwb`, SSE4a `extrq`/`insertq`) from an
+/// external vectored exception handler (`EXCEPTION_POINTERS*`).
+///
+/// Returns `true` if the instruction was emulated and execution should continue
+/// (`EXCEPTION_CONTINUE_EXECUTION`).
+///
+/// # Safety
+/// `info` must be a valid `EXCEPTION_POINTERS*` passed by Windows VEH dispatch.
+pub unsafe fn emulate_console_insn_exception(info: *mut core::ffi::c_void) -> bool {
+    let info = info.cast::<EXCEPTION_POINTERS>();
+    if info.is_null() {
+        return false;
+    }
+    // SAFETY: valid exception pointers from Windows VEH.
+    unsafe {
+        if (*info).ExceptionRecord.is_null() || (*info).ContextRecord.is_null() {
+            return false;
+        }
+        if (*(*info).ExceptionRecord).ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
+            return false;
+        }
+        if crate::console_insn::emulate(&mut *(*info).ContextRecord) != 0 {
+            return true;
+        }
+        emulate_amd_only(info)
+    }
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.

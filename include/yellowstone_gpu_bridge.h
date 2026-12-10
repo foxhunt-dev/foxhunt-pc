@@ -92,6 +92,8 @@ uint32_t ys_gpu_pause_menu_poll(uint32_t actions);
 void     ys_gpu_rage_settings_on_apply(void* settings_block);
 void     ys_gpu_rage_settings_on_needs_update(uintptr_t manager);
 void     ys_gpu_load_mods(uintptr_t game_base);
+uint32_t ys_gpu_patch_console_insns(uintptr_t host_base);
+int32_t  ys_gpu_emulate_console_insn(void* exception_pointers);
 
 } // extern "C"
 #endif // _WIN32

@@ -279,6 +279,96 @@ pub(crate) unsafe fn patch_image(base: usize, info: &ImageInfo) -> Result<PatchR
     Ok(report)
 }
 
+/// Patches AMD/Zen 2 console instructions directly in an already-mapped PE32+
+/// executable at `base` (for direct native PC executables hosted by
+/// `yellowstone_pc.dll`). Returns the total number of sites patched.
+///
+/// # Safety
+/// `base` must point to a mapped PE32+ image and no title thread may be
+/// executing inside it yet.
+pub unsafe fn patch_mapped_module(base: usize) -> Result<usize> {
+    if base == 0 {
+        return Ok(0);
+    }
+    // SAFETY: mapped PE headers at `base` (first 4 KiB page).
+    let hdr = unsafe { std::slice::from_raw_parts(base as *const u8, PAGE) };
+    if hdr.len() < 0x40 || hdr[0] != b'M' || hdr[1] != b'Z' {
+        return Ok(0);
+    }
+    let lfanew = u32::from_le_bytes([hdr[0x3C], hdr[0x3D], hdr[0x3E], hdr[0x3F]]) as usize;
+    if lfanew.saturating_add(24 + 0x70) > hdr.len()
+        || &hdr[lfanew..lfanew + 4] != b"PE\0\0"
+    {
+        return Ok(0);
+    }
+    let num_sections = u16::from_le_bytes([hdr[lfanew + 6], hdr[lfanew + 7]]) as usize;
+    let opt_size = u16::from_le_bytes([hdr[lfanew + 20], hdr[lfanew + 21]]) as usize;
+    let opt_off = lfanew + 24;
+    if opt_off + opt_size > hdr.len() || opt_size < 0x70 {
+        return Ok(0);
+    }
+    let size_of_image = u32::from_le_bytes([
+        hdr[opt_off + 56],
+        hdr[opt_off + 57],
+        hdr[opt_off + 58],
+        hdr[opt_off + 59],
+    ]);
+    let has_exception_table = layout::data_directory_offset(hdr, layout::dir::EXCEPTION)
+        .and_then(|off| layout::read_u32(hdr, off))
+        .is_some_and(|rva| rva != 0);
+
+    let sec_off = opt_off + opt_size;
+    let mut sections = Vec::with_capacity(num_sections);
+    for i in 0..num_sections {
+        let s = sec_off + i * 40;
+        if s + 40 > hdr.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&hdr[s..s + 8])
+            .trim_end_matches('\0')
+            .to_owned();
+        let virtual_size = u32::from_le_bytes([hdr[s + 8], hdr[s + 9], hdr[s + 10], hdr[s + 11]]);
+        let rva = u32::from_le_bytes([hdr[s + 12], hdr[s + 13], hdr[s + 14], hdr[s + 15]]);
+        let file_size = u32::from_le_bytes([hdr[s + 16], hdr[s + 17], hdr[s + 18], hdr[s + 19]]);
+        let file_offset = u32::from_le_bytes([hdr[s + 20], hdr[s + 21], hdr[s + 22], hdr[s + 23]]);
+        let characteristics = u32::from_le_bytes([hdr[s + 36], hdr[s + 37], hdr[s + 38], hdr[s + 39]]);
+        sections.push(foxhunt_pe::SectionInfo {
+            name,
+            rva,
+            virtual_size: if virtual_size != 0 { virtual_size } else { file_size },
+            file_offset,
+            file_size,
+            characteristics,
+        });
+    }
+
+    let info = ImageInfo {
+        machine: foxhunt_pe::MACHINE_AMD64,
+        characteristics: 0,
+        timestamp: 0,
+        subsystem: 0,
+        dll_characteristics: 0,
+        image_base: base as u64,
+        size_of_image,
+        entry_rva: 0,
+        stack_reserve: 0,
+        stack_commit: 0,
+        sections,
+        imports: Vec::new(),
+        delay_imports: Vec::new(),
+        exports: Vec::new(),
+        tls: None,
+        has_relocations: false,
+        has_exception_table,
+        has_load_config: false,
+        codeview: None,
+    };
+
+    // SAFETY: caller guarantees `base` is mapped and no title thread executes yet.
+    let report = unsafe { patch_image(base, &info) }?;
+    Ok(report.total())
+}
+
 /// Reads sorted `(begin_rva, end_rva)` function ranges from the mapped image's
 /// `.pdata` exception directory (if present).
 unsafe fn read_pdata_functions(base: usize, info: &ImageInfo) -> Vec<(u32, u32)> {

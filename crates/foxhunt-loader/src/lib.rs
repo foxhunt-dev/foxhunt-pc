@@ -40,8 +40,11 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    emulate_console_insn_exception, locate, log_crash, log_crashes_to, note_title_output,
+    report_crashes, report_unhandled,
 };
+#[cfg(windows)]
+pub use console_insn::patch::patch_mapped_module;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};

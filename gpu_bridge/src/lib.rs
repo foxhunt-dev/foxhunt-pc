@@ -1349,3 +1349,21 @@ pub extern "C" fn ys_gpu_rage_settings_on_needs_update(manager: usize) {
 pub extern "C" fn ys_gpu_load_mods(game_base: usize) {
     mod_loader::load_all(game_base);
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ys_gpu_patch_console_insns(host_base: usize) -> u32 {
+    // SAFETY: called once from DllMain before any title thread executes.
+    match unsafe { foxhunt_loader::patch_mapped_module(host_base) } {
+        Ok(n) => n as u32,
+        Err(e) => {
+            log_msg(&format!("[CPU-COMPAT] console_insn patch skipped: {e}"));
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ys_gpu_emulate_console_insn(exception_pointers: *mut c_void) -> i32 {
+    // SAFETY: called from pc_vectored_exception_logger with Windows EXCEPTION_POINTERS*.
+    i32::from(unsafe { foxhunt_loader::emulate_console_insn_exception(exception_pointers) })
+}
