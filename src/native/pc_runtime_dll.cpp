@@ -969,6 +969,9 @@ static void ensure_gpu_bridge_initialized() {
         if (g_host_base != 0) {
             // Feed RAGE 1.0.2.1's 30s watchdog heartbeat (host+0x71B6338) during cold shader compilation.
             ys_gpu_feed_watchdog_at(g_host_base + 0x71B6338ULL);
+            // Load native `.dll` / `.asi` mods (including `mods\yellowstone_pc_settings.dll`
+            // and `mods\yellowstone_teleport.dll`) safely outside `DllMain` loader lock.
+            ys_gpu_load_mods(g_host_base);
         }
     });
 }

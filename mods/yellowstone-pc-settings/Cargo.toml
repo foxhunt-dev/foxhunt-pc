@@ -1,0 +1,13 @@
+[package]
+name = "yellowstone-pc-settings"
+description = "First-party Yellowstone Native PC Settings Mod (integrates directly into GTA VI's Pause Menu -> Settings)"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "yellowstone_pc_settings"
+crate-type = ["cdylib"]
+
+[dependencies]
+yellowstone-mod-sdk = { workspace = true }

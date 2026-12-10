@@ -330,6 +330,8 @@ pub struct LauncherConfig {
     pub vram_cap_mb: u32,
     pub vsync: bool,
     pub hud_enabled: bool,
+    #[serde(default = "default_true")]
+    pub mods_enabled: bool,
     pub frame_gen: bool,
     pub fg_multiplier: u32,
     pub fg_backend: FgBackend,
@@ -337,6 +339,10 @@ pub struct LauncherConfig {
     /// Native RAGE 0x6F8 settings block overrides (applied directly by SettingsManager hook).
     #[serde(default)]
     pub engine: BTreeMap<String, f64>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for LauncherConfig {
@@ -359,6 +365,7 @@ impl Default for LauncherConfig {
             vram_cap_mb: 0,
             vsync: false,
             hud_enabled: true,
+            mods_enabled: true,
             frame_gen: false,
             fg_multiplier: 2,
             fg_backend: FgBackend::Auto,
@@ -564,6 +571,7 @@ impl LauncherConfig {
             .env("FOXHUNT_SHARPENING", format!("{:.2}", self.sharpness.clamp(0.0, 1.0)))
             .env("FOXHUNT_DISPLAY_MODE", self.display_mode.env_val())
             .env("FOXHUNT_HUD", if self.hud_enabled { "1" } else { "0" })
+            .env("YS_NO_MODS", if self.mods_enabled { "0" } else { "1" })
             .env("FOXHUNT_DLSS_FG", fg_count.to_string())
             .env("FOXHUNT_FG_BACKEND", self.fg_backend.env_val())
             .env("FOXHUNT_REFLEX", self.reflex.env_val());

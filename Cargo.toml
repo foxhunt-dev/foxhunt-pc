@@ -5,6 +5,7 @@ members = [
     "gpu_engine",
     "gpu_bridge",
     "launcher",
+    "mods/*",
 ]
 
 [workspace.package]
@@ -25,6 +26,7 @@ foxhunt-formats = { path = "crates/foxhunt-formats" }
 foxhunt-pipeline = { path = "crates/foxhunt-pipeline" }
 foxhunt-game = { path = "crates/foxhunt-game" }
 foxhunt-tracy = { path = "crates/foxhunt-tracy" }
+yellowstone-mod-sdk = { path = "crates/yellowstone-mod-sdk" }
 
 # External crates
 anyhow = "1.0.105"

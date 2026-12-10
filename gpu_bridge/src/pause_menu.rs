@@ -1351,3 +1351,343 @@ pub fn poll(actions: u32) -> u32 {
     }
     1
 }
+
+// ===========================================================================
+// Shared Live State Accessors for `YellowstoneModApi` (`mod_loader.rs`)
+// ===========================================================================
+
+fn with_state<R>(f: impl FnOnce(&mut MenuState) -> R) -> R {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.get_or_insert_with(MenuState::default);
+    if !st.initialized {
+        st.cfg = load_config_with_env();
+        st.initialized = true;
+    }
+    f(st)
+}
+
+pub(crate) fn api_get_display_mode() -> u32 {
+    with_state(|st| match st.cfg.display_mode.as_str() {
+        "Windowed" => 0,
+        "Fullscreen" => 2,
+        _ => 1,
+    })
+}
+
+pub(crate) fn api_set_display_mode(mode: u32) {
+    with_state(|st| {
+        let (label, gpu_mode) = match mode {
+            0 => ("Windowed", foxhunt_gpu::DISPLAY_WINDOWED),
+            2 => ("Fullscreen", foxhunt_gpu::DISPLAY_FULLSCREEN),
+            _ => ("Borderless", foxhunt_gpu::DISPLAY_BORDERLESS),
+        };
+        st.cfg.display_mode = label.to_owned();
+        foxhunt_gpu::set_display_mode(gpu_mode);
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_sync_hud_enabled(enabled: bool) {
+    with_state(|st| {
+        st.cfg.hud_enabled = enabled;
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_get_upscaler_backend() -> u32 {
+    with_state(|st| match st.cfg.upscaler_backend.as_str() {
+        "Dlss" => 1,
+        "Fsr" => 2,
+        "Taa2" => 3,
+        _ => 0,
+    })
+}
+
+pub(crate) fn api_set_upscaler_backend(backend: u32) {
+    with_state(|st| {
+        let (name, ask) = match backend {
+            1 => ("Dlss", Some(foxhunt_gpu::dlss::DLSS)),
+            2 => ("Fsr", Some(foxhunt_gpu::dlss::FSR)),
+            3 => ("Taa2", Some(foxhunt_gpu::dlss::OWN)),
+            _ => ("Auto", None),
+        };
+        st.cfg.upscaler_backend = name.to_owned();
+        foxhunt_gpu::dlss::ask_upscaler(ask);
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_get_upscaler_scale() -> f32 {
+    with_state(|st| match st.cfg.upscaler.as_str() {
+        "Dlaa" => 1.0,
+        "UltraQuality" => 0.77,
+        "Quality" => 0.67,
+        "Balanced" => 0.58,
+        "Performance" => 0.50,
+        _ => 0.67,
+    })
+}
+
+pub(crate) fn api_set_upscaler_scale(scale: f32) {
+    let clamped = scale.clamp(0.50, 1.00);
+    with_state(|st| {
+        st.cfg.upscaler = if clamped >= 0.95 {
+            "Dlaa"
+        } else if clamped >= 0.72 {
+            "UltraQuality"
+        } else if clamped >= 0.62 {
+            "Quality"
+        } else if clamped >= 0.54 {
+            "Balanced"
+        } else {
+            "Performance"
+        }
+        .to_owned();
+        foxhunt_gpu::dlss::ask_scale(f64::from(clamped));
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_get_dlss_preset() -> u32 {
+    with_state(|st| match st.cfg.dlss_preset.as_str() {
+        "K" => 1,
+        "J" => 2,
+        "L" => 3,
+        "E" => 4,
+        _ => 0,
+    })
+}
+
+pub(crate) fn api_set_dlss_preset(preset_idx: u32) {
+    with_state(|st| {
+        let (name, code) = match preset_idx {
+            1 => ("K", 11u32),
+            2 => ("J", 10u32),
+            3 => ("L", 12u32),
+            4 => ("E", 5u32),
+            _ => ("M", 13u32),
+        };
+        st.cfg.dlss_preset = name.to_owned();
+        foxhunt_gpu::dlss::ask_preset(code);
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_get_sharpness() -> f32 {
+    with_state(|st| st.cfg.sharpness)
+}
+
+pub(crate) fn api_set_sharpness(sharpness: f32) {
+    let s = sharpness.clamp(0.0, 0.50);
+    with_state(|st| {
+        st.cfg.sharpness = s;
+        foxhunt_gpu::sharpen::ask(f64::from(s));
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_get_frame_gen() -> u32 {
+    with_state(|st| {
+        if !st.cfg.frame_gen {
+            0
+        } else {
+            st.cfg.fg_multiplier.clamp(2, 4) - 1
+        }
+    })
+}
+
+pub(crate) fn api_set_frame_gen(extra_frames: u32) -> u32 {
+    let count = extra_frames.min(3);
+    with_state(|st| {
+        st.cfg.frame_gen = count > 0;
+        if count > 0 {
+            st.cfg.fg_multiplier = count + 1;
+        }
+        let got = foxhunt_gpu::dlssfg::ask(count);
+        let _ = save_config(&mut st.cfg);
+        got
+    })
+}
+
+pub(crate) fn api_get_fg_backend() -> u32 {
+    with_state(|st| match st.cfg.fg_backend.as_str() {
+        "Dlss" => 1,
+        "Fsr" => 2,
+        "Mvfg" => 3,
+        _ => 0,
+    })
+}
+
+pub(crate) fn api_set_fg_backend(backend: u32) {
+    with_state(|st| {
+        let (name, ask) = match backend {
+            1 => ("Dlss", Some(1u32)),
+            2 => ("Fsr", Some(2u32)),
+            3 => ("Mvfg", Some(3u32)),
+            _ => ("Auto", None),
+        };
+        st.cfg.fg_backend = name.to_owned();
+        foxhunt_gpu::dlssfg::ask_generator(ask);
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_get_reflex() -> u32 {
+    with_state(|st| match st.cfg.reflex.as_str() {
+        "On" => 1,
+        "Boost" => 2,
+        _ => 0,
+    })
+}
+
+pub(crate) fn api_set_reflex(mode: u32) {
+    if foxhunt_gpu::is_amd_adapter() {
+        return;
+    }
+    with_state(|st| {
+        let (name, m) = match mode {
+            1 => ("On", foxhunt_gpu::reflex::Mode::On),
+            2 => ("Boost", foxhunt_gpu::reflex::Mode::Boost),
+            _ => ("Off", foxhunt_gpu::reflex::Mode::Off),
+        };
+        st.cfg.reflex = name.to_owned();
+        foxhunt_gpu::reflex::set(m);
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_get_texture_detail() -> u32 {
+    with_state(|st| match st.cfg.graphics_profile.as_str() {
+        "High" => 1,
+        "Medium" => 2,
+        _ => 0,
+    })
+}
+
+pub(crate) fn api_set_texture_detail(drop_level: u32) {
+    let drop_clamped = drop_level.min(2);
+    with_state(|st| {
+        st.cfg.graphics_profile = match drop_clamped {
+            1 => "High",
+            2 => "Medium",
+            _ => "Ultra",
+        }
+        .to_owned();
+        foxhunt_gpu::cardmem::ask_texture_drop(drop_clamped);
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_get_vram_budget_mb() -> u32 {
+    with_state(|st| st.cfg.vram_cap_mb)
+}
+
+pub(crate) fn api_set_vram_budget_mb(mb: u32) {
+    with_state(|st| {
+        st.cfg.vram_cap_mb = mb;
+        let bytes = if mb == 0 { None } else { Some(u64::from(mb) * 1024 * 1024) };
+        foxhunt_gpu::cardmem::ask(bytes);
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_get_mouse_sens_x100() -> u32 {
+    with_state(|st| (st.cfg.mouse_sens * 100.0).round().clamp(20.0, 300.0) as u32)
+}
+
+pub(crate) fn api_set_mouse_sens_x100(x100: u32) {
+    let c = x100.clamp(20, 300);
+    with_state(|st| {
+        st.cfg.mouse_sens = c as f32 / 100.0;
+        LAST_SENS_X100.store(c, Ordering::Relaxed);
+        if let Some(cb) = MOUSE_SENS_CB.get() {
+            cb(c);
+        }
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_persist_config() {
+    with_state(|st| {
+        st.cfg.engine = crate::rage_settings::snapshot_overrides();
+        let _ = save_config(&mut st.cfg);
+    });
+}
+
+pub(crate) fn api_save_and_restart() {
+    with_state(|st| {
+        st.cfg.engine = crate::rage_settings::snapshot_overrides();
+        trigger_save_and_restart(st);
+    });
+}
+
+pub(crate) fn api_current_preset() -> i32 {
+    current_engine_preset_idx().map_or(-1, |i| i as i32)
+}
+
+pub(crate) fn api_apply_preset(preset_id: u32) {
+    let batch: Vec<(&str, Option<f64>)> = match preset_id {
+        0 => ENGINE_ROWS.iter().map(|r| (r.key, None)).collect(),
+        1 => ENGINE_ROWS
+            .iter()
+            .map(|r| {
+                let v = match r.key {
+                    "volumetrics_quality"
+                    | "rt_directional_shadows"
+                    | "rt_local_shadows"
+                    | "directional_shadow_quality"
+                    | "global_illumination_quality"
+                    | "reflection_quality"
+                    | "shadow_soft_shadows"
+                    | "lighting_quality"
+                    | "water_quality"
+                    | "particle_quality" => Some(3.0),
+                    "rt_dynamic_shadows" => Some(1.0),
+                    "vrs_enabled" | "motion_blur" => Some(0.0),
+                    "grass_lod" | "lod_scale" => Some(2.0),
+                    _ => None,
+                };
+                (r.key, v)
+            })
+            .collect(),
+        2 => ENGINE_ROWS
+            .iter()
+            .map(|r| {
+                let v = match r.key {
+                    "volumetrics_quality" => Some(1.0),
+                    "rt_local_shadows" => Some(0.0),
+                    "vrs_enabled" => Some(1.0),
+                    "directional_shadow_quality" => Some(2.0),
+                    "shadow_soft_shadows" => Some(1.0),
+                    "motion_blur" => Some(0.0),
+                    _ => None,
+                };
+                (r.key, v)
+            })
+            .collect(),
+        _ => ENGINE_ROWS
+            .iter()
+            .map(|r| {
+                let v = match r.key {
+                    "volumetrics_quality" => Some(0.0),
+                    "rt_directional_shadows" => Some(0.0),
+                    "rt_local_shadows" => Some(0.0),
+                    "rt_dynamic_shadows" => Some(0.0),
+                    "vrs_enabled" => Some(1.0),
+                    "directional_shadow_quality" => Some(1.0),
+                    "shadow_soft_shadows" => Some(0.0),
+                    "lighting_quality" => Some(1.0),
+                    "water_quality" => Some(1.0),
+                    "particle_quality" => Some(1.0),
+                    "grass_lod" => Some(0.5),
+                    "lod_scale" => Some(0.75),
+                    "motion_blur" => Some(0.0),
+                    _ => None,
+                };
+                (r.key, v)
+            })
+            .collect(),
+    };
+    let _ = crate::rage_settings::set_overrides_batch(&batch);
+    api_persist_config();
+}

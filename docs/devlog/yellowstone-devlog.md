@@ -66,6 +66,18 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 22 — `2026-12-09` · Native GTA VI Pause Menu -> Settings Integration + Yellowstone Modding Platform (`.dll`/`.asi` Mod Loader + 2 First-Party Shipping Mods)
+- **Hooked GTA VI's Real Built-In Pause Menu -> Settings (`gpu_bridge/src/native_pause_menu.rs`, zero `.rpf` edits):**
+  - Installed the 3 prologue-verified build `1.0.2.1` hooks (`CText::FindEntry` `0x0375_80d0`, `CSettingsMenu::AddSettingsCategory` `0x023a_5790`, `FinalizeSections` `0x0239_e0a0`) backed by a dynamic, thread-safe, mod-extensible registry (`YellowstoneRowItem` `0x80`-byte `SpecialRowItem` ABI + `0xD8`-byte `PropertyPath` cloning, verified with compile-time layout assertions).
+  - Any mod can register its own native Pause Menu -> Settings categories, sections, and `< Value >` carousel/action rows using GTA VI's real UI assets, fonts, controller/mouse navigation, descriptions, and audio.
+- **Built Yellowstone Modding SDK v1 & Native `.dll`/`.asi` Mod Loader (`crates/yellowstone-mod-sdk`, `include/yellowstone_mod_sdk.h`, `gpu_bridge/src/mod_loader.rs`):**
+  - Scans `<exe-dir>\mods\` and `%LOCALAPPDATA%\Yellowstone\mods\` for `.dll` and `.asi` mods (toggleable via Launcher checkbox or `YS_NO_MODS=1`).
+  - Standard `.asi`/`.dll` mods load via `DllMain`; Yellowstone SDK mods exporting `yellowstone_mod_init(const YellowstoneModApi*)` receive the full C-ABI host table (native Pause Menu builder, live display/upscaler/FG/HUD/Reflex/controls API, live RAGE `0x6F8` engine settings & presets, player position & teleport API, gameplay tick callbacks, and prologue-verified inline detour installer).
+- **Shipped Two Standalone First-Party Mods in `mods\` (included in Portable & RTX 3090 releases):**
+  1. **`mods\yellowstone_pc_settings.dll`** (`130 KB`): registers **`PC Graphics`** (Presets incl. `Dev Ultra`, Display Mode, Upscaler Backend/Quality, DLSS Preset, NIS Sharpness, Frame Gen `2x–4x`, Reflex, Texture Detail, HUD Mode, Save & Restart), **`Advanced Graphics`** (live RAGE `0x6F8` engine graphics knobs + Reset), and **`PC System`** (Mouse Sensitivity, VRAM Budget, Save & Restart) directly inside GTA VI's Pause Menu -> Settings (`F10` overlay also kept as quick-access fallback).
+  2. **`mods\yellowstone_teleport.dll`** (`129 KB`): registers **`Teleport`** directly inside GTA VI's Pause Menu -> Settings (Map GPS Waypoint, 5 Vice City landmarks, Auto-Benchmark Tour) and owns the `F6` / `F9` / `F11` / `YS_WARP_TEST=1` tick handler cleanly outside the core runtime.
+- **Live-Verified End-to-End in Vice City:** `2` mods loaded -> **`4` native Pause Menu categories, `42` rows, `169` localized labels**, live `YS_WARP_TEST=1` teleport triggered from `yellowstone_teleport.dll` (`Vice Beach - Ocean Strip`), `1/1` CTest, and `ZERO_GAME_FILES_AUDIT=PASS`.
+
 ### Entry 21 — `2026-12-09` · True Fullscreen & Borderless Fullscreen Fix (Zero Taskbar Across FoxHunt Intro & Game, `UAC_InputIndicatorOverlayWnd` Hijack Fix, Live `F10` / `Alt+Enter`)
 - **Root-caused why Fullscreen & Borderless showed the Windows Taskbar and ignored `FOXHUNT_DISPLAY_MODE`:**
   1. **`title_window()` hijacked Windows' `UAC_InputIndicatorOverlayWnd` (`WS_EX_NOACTIVATE`):** `EnumWindows` matched the OS IME/input indicator helper window before RAGE's real `sgaWindowClass` window — because `WS_EX_NOACTIVATE` windows can never become foreground, Windows 11 always kept the Taskbar on top of both the FoxHunt intro and gameplay.

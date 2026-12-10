@@ -598,7 +598,7 @@ pub fn render_graphics(ui: &mut Ui, app: &mut YellowstoneApp) {
                 });
         });
 
-        setting_row(ui, "VSync & Telemetry HUD", "F3 toggles the live frametime HUD anytime in-game", |ui| {
+        setting_row(ui, "VSync, HUD & Mods", "F3 toggles HUD; mods\\*.dll and *.asi integrate directly into GTA VI's Pause Menu", |ui| {
             ui.horizontal(|ui| {
                 if ui.checkbox(&mut app.cfg.hud_enabled, "Telemetry HUD (F3)").changed() {
                     changed = true;
@@ -606,8 +606,49 @@ pub fn render_graphics(ui: &mut Ui, app: &mut YellowstoneApp) {
                 if ui.checkbox(&mut app.cfg.vsync, "VSync").changed() {
                     changed = true;
                 }
+                if ui.checkbox(&mut app.cfg.mods_enabled, "Load Mods (mods\\)").changed() {
+                    changed = true;
+                }
             });
         });
+        let mods_dir = app.runtime_dir.join("mods");
+        let found_mods: Vec<String> = std::fs::read_dir(&mods_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi")
+                    })
+            })
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        setting_row(
+            ui,
+            "Installed Mods",
+            if found_mods.is_empty() {
+                "Drop .dll or .asi mods into mods\\ to load automatically"
+            } else {
+                "Active mods loaded into GTA VI's native Pause Menu & gameplay loop"
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    let summary = if found_mods.is_empty() {
+                        "None found".to_owned()
+                    } else {
+                        found_mods.join(", ")
+                    };
+                    ui.label(RichText::new(summary).size(12.0).color(theme::TEXT_MUTED));
+                    if ui.button("Open mods\\").clicked() {
+                        let _ = std::fs::create_dir_all(&mods_dir);
+                        let _ = std::process::Command::new("explorer.exe").arg(&mods_dir).spawn();
+                    }
+                });
+            },
+        );
     });
 
     if changed {

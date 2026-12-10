@@ -15,6 +15,8 @@ mod audio_xma;
 mod copyback;
 mod heap_events;
 mod mips;
+mod mod_loader;
+mod native_pause_menu;
 mod pause_menu;
 mod perf_hooks;
 mod pieces;
@@ -1287,4 +1289,9 @@ pub extern "C" fn ys_gpu_rage_settings_on_apply(block: *mut c_void) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ys_gpu_rage_settings_on_needs_update(manager: usize) {
     rage_settings::on_needs_update(manager);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ys_gpu_load_mods(game_base: usize) {
+    mod_loader::load_all(game_base);
 }

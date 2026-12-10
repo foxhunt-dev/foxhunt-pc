@@ -225,6 +225,30 @@ pub fn get_title_default(key: &str) -> Option<f64> {
     guard.as_ref().and_then(|st| st.title_defaults.get(key).copied())
 }
 
+/// Returns `(effective_value, is_override)` for a RAGE `0x6F8` setting key.
+pub fn get_effective(key: &str) -> Option<(f64, bool)> {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.get_or_insert_with(EngineState::new);
+    ensure_loaded(st);
+    if let Some(&v) = st.overrides.get(key) {
+        return Some((v, true));
+    }
+    if let Some(&v) = st.title_defaults.get(key) {
+        return Some((v, false));
+    }
+    find_def(key).and_then(|d| d.choices.first().map(|c| (c.value, false)))
+}
+
+pub fn clear_override(key: &str) {
+    let _ = set_override(key, None);
+}
+
+pub fn clear_all_overrides() {
+    let keys: Vec<&'static str> = SETTINGS.iter().map(|s| s.key).collect();
+    let batch: Vec<(&str, Option<f64>)> = keys.into_iter().map(|k| (k, None)).collect();
+    let _ = set_overrides_batch(&batch);
+}
+
 pub fn snapshot_overrides() -> BTreeMap<String, f64> {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(EngineState::new);

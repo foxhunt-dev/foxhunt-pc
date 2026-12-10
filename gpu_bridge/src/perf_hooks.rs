@@ -9,9 +9,8 @@
 
 use std::cell::Cell;
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
-use std::time::{Duration, Instant};
 
 use crate::heap_events::InstallHookFn;
 
@@ -377,47 +376,20 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
         unsafe { std::mem::transmute(INGAME_TICK_ORIG.load(Ordering::Acquire)) };
     foxhunt_gpu::reflex::tick_begin();
     let r = orig(state);
-    warp_tick_poll();
+    crate::mod_loader::dispatch_tick();
     foxhunt_gpu::reflex::tick_end();
     r
 }
 
 // ===========================================================================
-// 5b. Native PC In-Game Teleport & Open-World Benchmark Suite (F9/F10/F11)
+// 5b. Native PC World & Teleport Primitives (consumed by `mods\yellowstone_teleport.dll`)
 // ===========================================================================
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetAsyncKeyState(vkey: i32) -> i16;
-}
 
 #[repr(C, align(16))]
 struct AlignedVec4([f32; 4]);
 
 #[repr(C, align(16))]
 struct WarpParamsBuf([u8; 0x80]);
-
-struct WarpSpot {
-    name: &'static str,
-    x: f32,
-    y: f32,
-    z: f32,
-    heading_deg: f32,
-}
-
-const BENCH_SPOTS: [WarpSpot; 5] = [
-    WarpSpot { name: "Vice Beach - Ocean Strip", x: 1448.1, y: 360.0, z: 10.0, heading_deg: 270.0 },
-    WarpSpot { name: "Vice City - Downtown", x: -2.1, y: 51.2, z: 10.0, heading_deg: 180.0 },
-    WarpSpot { name: "Leonida - Highway Overpass", x: -450.0, y: 950.0, z: 25.0, heading_deg: 0.0 },
-    WarpSpot { name: "Vice City - Midtown Ave", x: 180.0, y: 420.0, z: 14.0, heading_deg: 90.0 },
-    WarpSpot { name: "Vice Beach - North Strip", x: 1380.0, y: 680.0, z: 12.0, heading_deg: 180.0 },
-];
-
-static WARP_SPOT_IDX: AtomicU32 = AtomicU32::new(0);
-static WARP_KEY_MASK: AtomicU32 = AtomicU32::new(0);
-static TOUR_ACTIVE: AtomicBool = AtomicBool::new(false);
-static TOUR_LAST: Mutex<Option<Instant>> = Mutex::new(None);
-static AUTO_BENCH_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn ptr_ok(p: u64) -> bool {
     p >= 0x10000 && p < 0x0000_8000_0000_0000
@@ -495,94 +467,57 @@ unsafe fn trigger_player_warp(base: usize, label: &str, x: f32, y: f32, z: f32, 
     ok
 }
 
-fn warp_tick_poll() {
+pub(crate) fn world_is_ingame() -> bool {
     let base = PERF_IMAGE_BASE.load(Ordering::Acquire);
     if base == 0 {
-        return;
+        return false;
     }
-    let (in_world, busy) = unsafe {
+    unsafe {
         let frontend = ((base + WARP_UI_FRONTEND) as *const u8).read_volatile() != 0;
-        let mgr_active = ((base + WARP_MGR_ACTIVE) as *const u8).read_volatile() != 0;
-        let warp_busy = ((base + WARP_BUSY) as *const u8).read_volatile() != 0;
         let pos = read_player_xyz(base);
         let spawned = pos.is_some_and(|p| p[0].abs() > 1.0 || p[1].abs() > 1.0);
-        (!frontend && spawned, mgr_active || warp_busy)
-    };
-    if !in_world {
-        return;
+        !frontend && spawned
     }
+}
 
-    // Optional automated benchmark mode via env var `YS_WARP_TEST=1`
-    if !AUTO_BENCH_STARTED.load(Ordering::Relaxed)
-        && std::env::var("YS_WARP_TEST").is_ok_and(|v| v.trim() == "1")
-        && !AUTO_BENCH_STARTED.swap(true, Ordering::AcqRel)
-    {
-        TOUR_ACTIVE.store(true, Ordering::Release);
-        crate::log_msg("[WARP] YS_WARP_TEST=1 detected: starting automated open-world teleport benchmark");
+pub(crate) fn world_is_warp_busy() -> bool {
+    let base = PERF_IMAGE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return true;
     }
-
-    // Edge-detect F9 (0x78), F6 (0x75, moved off F10 so F10 opens the Pause & Settings Menu), F11 (0x7A)
-    const VK_F9: i32 = 0x78;
-    const VK_F6: i32 = 0x75;
-    const VK_F11: i32 = 0x7A;
-    let f9 = (unsafe { GetAsyncKeyState(VK_F9) } as u16 & 0x8000) != 0;
-    let f6 = (unsafe { GetAsyncKeyState(VK_F6) } as u16 & 0x8000) != 0;
-    let f11 = (unsafe { GetAsyncKeyState(VK_F11) } as u16 & 0x8000) != 0;
-    let now_mask = (u32::from(f9)) | (u32::from(f6) << 1) | (u32::from(f11) << 2);
-    let prev_mask = WARP_KEY_MASK.swap(now_mask, Ordering::Relaxed);
-    let pressed = now_mask & !prev_mask;
-
-    if (pressed & 4) != 0 {
-        let on = !TOUR_ACTIVE.load(Ordering::Relaxed);
-        TOUR_ACTIVE.store(on, Ordering::Release);
-        let msg = if on {
-            "[WARP] F11 Auto-Benchmark Tour: STARTED (12s dwell per open-world spot)"
-        } else {
-            "[WARP] F11 Auto-Benchmark Tour: STOPPED"
-        };
-        tracing::info!("{msg}");
-        crate::log_msg(msg);
+    unsafe {
+        let mgr_active = ((base + WARP_MGR_ACTIVE) as *const u8).read_volatile() != 0;
+        let warp_busy = ((base + WARP_BUSY) as *const u8).read_volatile() != 0;
+        mgr_active || warp_busy
     }
+}
 
-    if busy {
-        return;
+pub(crate) fn world_player_pos() -> Option<[f32; 3]> {
+    let base = PERF_IMAGE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
     }
+    unsafe { read_player_xyz(base) }
+}
 
-    if (pressed & 1) != 0 {
-        // F9: warp to next curated open-world benchmark spot
-        let idx = (WARP_SPOT_IDX.fetch_add(1, Ordering::Relaxed) as usize) % BENCH_SPOTS.len();
-        let sp = &BENCH_SPOTS[idx];
-        unsafe { trigger_player_warp(base, sp.name, sp.x, sp.y, sp.z, sp.heading_deg) };
-        if let Ok(mut t) = TOUR_LAST.lock() {
-            *t = Some(Instant::now());
-        }
-        return;
+pub(crate) fn world_warp_to(label: &str, x: f32, y: f32, z: f32, heading_deg: f32) -> bool {
+    let base = PERF_IMAGE_BASE.load(Ordering::Acquire);
+    if base == 0 || world_is_warp_busy() {
+        return false;
     }
+    unsafe { trigger_player_warp(base, label, x, y, z, heading_deg) }
+}
 
-    if (pressed & 2) != 0 {
-        // F6: warp to active Pause Map GPS Waypoint
-        if let Some((wx, wy)) = unsafe { read_gps_waypoint(base) } {
-            unsafe { trigger_player_warp(base, "Map Waypoint", wx, wy, 25.0, 0.0) };
-        } else {
-            crate::log_msg("[WARP] F6 pressed but no active Map GPS Waypoint set");
-        }
-        return;
+pub(crate) fn world_warp_to_waypoint() -> bool {
+    let base = PERF_IMAGE_BASE.load(Ordering::Acquire);
+    if base == 0 || world_is_warp_busy() {
+        return false;
     }
-
-    if TOUR_ACTIVE.load(Ordering::Acquire) {
-        if let Ok(mut last) = TOUR_LAST.lock() {
-            let due = match *last {
-                None => true,
-                Some(t) => t.elapsed() >= Duration::from_secs(12),
-            };
-            if due {
-                let idx = (WARP_SPOT_IDX.fetch_add(1, Ordering::Relaxed) as usize) % BENCH_SPOTS.len();
-                let sp = &BENCH_SPOTS[idx];
-                if unsafe { trigger_player_warp(base, sp.name, sp.x, sp.y, sp.z, sp.heading_deg) } {
-                    *last = Some(Instant::now());
-                }
-            }
-        }
+    if let Some((wx, wy)) = unsafe { read_gps_waypoint(base) } {
+        unsafe { trigger_player_warp(base, "Map Waypoint", wx, wy, 25.0, 0.0) }
+    } else {
+        crate::log_msg("[WARP] No active Map GPS Waypoint set");
+        false
     }
 }
 
@@ -1405,6 +1340,14 @@ pub fn install_all(
         && let Some(mgr) = foxhunt_game::hooks::hooks(RETAIL_BLAKE3).and_then(|h| h.settings)
     {
         crate::rage_settings::init_metadata(mgr);
+    }
+
+    // 13. Native GTA VI Pause Menu -> Settings hooks (`CText::FindEntry`, `AddSettingsCategory`, `FinalizeSections`)
+    if !skip("pause_menu") {
+        // SAFETY: `image_base` is our mapped build 1.0.2.1 `game_pc_native.exe`.
+        if unsafe { crate::native_pause_menu::install(image_base) } {
+            count += 3;
+        }
     }
 
     count

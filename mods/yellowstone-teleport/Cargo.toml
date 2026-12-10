@@ -1,0 +1,13 @@
+[package]
+name = "yellowstone-teleport"
+description = "First-party Yellowstone Vice City Teleport & Benchmark Tour Mod (GTA VI native Pause Menu + F6/F9/F11)"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "yellowstone_teleport"
+crate-type = ["cdylib"]
+
+[dependencies]
+yellowstone-mod-sdk = { workspace = true }

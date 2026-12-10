@@ -13,6 +13,7 @@ foxhunt-gpu = { path = "../gpu_engine" }
 foxhunt-formats = { path = "../crates/foxhunt-formats" }
 foxhunt-game = { path = "../crates/foxhunt-game" }
 foxhunt-loader = { path = "../crates/foxhunt-loader" }
+yellowstone-mod-sdk = { path = "../crates/yellowstone-mod-sdk" }
 opus-pure = "0.2.4"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
