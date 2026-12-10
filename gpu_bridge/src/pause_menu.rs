@@ -136,10 +136,10 @@ fn load_config_with_env() -> SavedConfig {
         cfg.height = h;
     }
     if let Ok(v) = std::env::var("FOXHUNT_DISPLAY_MODE") {
-        cfg.display_mode = if v.trim().eq_ignore_ascii_case("windowed") {
-            "Windowed".to_owned()
-        } else {
-            "Borderless".to_owned()
+        cfg.display_mode = match v.trim().to_ascii_lowercase().as_str() {
+            "windowed" | "window" => "Windowed".to_owned(),
+            "fullscreen" | "exclusive" => "Fullscreen".to_owned(),
+            _ => "Borderless".to_owned(),
         };
     }
     if let Ok(v) = std::env::var("YS_CONSOLE") {
@@ -657,12 +657,17 @@ fn step_item(st: &mut MenuState, item: Item, delta: i32) {
             mark_restart(st, "Resolution");
         }
         Item::DisplayMode => {
-            st.cfg.display_mode = if st.cfg.display_mode == "Borderless" {
-                "Windowed".to_owned()
-            } else {
-                "Borderless".to_owned()
+            let opts = ["Borderless", "Fullscreen", "Windowed"];
+            let idx = opts.iter().position(|&x| x == st.cfg.display_mode).unwrap_or(0);
+            let next = ((idx as i32 + delta).rem_euclid(opts.len() as i32)) as usize;
+            st.cfg.display_mode = opts[next].to_owned();
+            let mode = match opts[next] {
+                "Fullscreen" => foxhunt_gpu::DISPLAY_FULLSCREEN,
+                "Windowed" => foxhunt_gpu::DISPLAY_WINDOWED,
+                _ => foxhunt_gpu::DISPLAY_BORDERLESS,
             };
-            mark_restart(st, "Display Mode");
+            foxhunt_gpu::set_display_mode(mode);
+            st.status_note = format!("Display Mode: {} (live, Alt+Enter toggles)", opts[next]);
         }
         Item::ConsoleMode => {
             st.cfg.console_mode = if st.cfg.console_mode == "SeriesX" {
@@ -982,10 +987,15 @@ fn item_display(st: &MenuState, item: Item) -> (&'static str, String, &'static s
             Tone::Later,
         ),
         Item::DisplayMode => (
-            "Display Mode",
-            st.cfg.display_mode.clone(),
-            "RESTART",
-            Tone::Later,
+            "Display Mode (Alt+Enter)",
+            match st.cfg.display_mode.as_str() {
+                "Fullscreen" => "Fullscreen (Topmost)",
+                "Windowed" => "Windowed",
+                _ => "Borderless Fullscreen",
+            }
+            .to_owned(),
+            "LIVE",
+            Tone::Now,
         ),
         Item::ConsoleMode => (
             "Console Fidelity",

@@ -2696,6 +2696,96 @@ HANDLE WINAPI hook_CreateThread(
     return h;
 }
 
+using CreateWindowExAFn = HWND(WINAPI*)(
+    DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+static CreateWindowExAFn g_orig_create_window_exa = nullptr;
+
+static int resolve_startup_display_mode_cpp() {
+    // 0 = Windowed, 1 = Borderless Fullscreen (default), 2 = Fullscreen (Topmost)
+    char buf[64] = {};
+    DWORD n = GetEnvironmentVariableA("FOXHUNT_DISPLAY_MODE", buf, sizeof(buf));
+    if (n == 0) {
+        n = GetEnvironmentVariableA("DARNER_DISPLAY_MODE", buf, sizeof(buf));
+    }
+    if (n > 0 && n < sizeof(buf)) {
+        std::string s(buf, n);
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+        size_t first = 0;
+        while (first < s.size() && (s[first] == ' ' || s[first] == '\t')) ++first;
+        s = s.substr(first);
+        if (s == "windowed" || s == "window") return 0;
+        if (s == "fullscreen" || s == "exclusive" || s == "exclusive-fullscreen") return 2;
+        if (s == "borderless" || s == "borderless-fullscreen" || s == "borderless_fullscreen") return 1;
+    }
+    return 1;
+}
+
+HWND WINAPI hook_CreateWindowExA(
+    DWORD dwExStyle,
+    LPCSTR lpClassName,
+    LPCSTR lpWindowName,
+    DWORD dwStyle,
+    int X,
+    int Y,
+    int nWidth,
+    int nHeight,
+    HWND hWndParent,
+    HMENU hMenu,
+    HINSTANCE hInstance,
+    LPVOID lpParam) {
+    const bool is_sga = (reinterpret_cast<uintptr_t>(lpClassName) > 0xFFFFu) &&
+        (std::strcmp(lpClassName, "sgaWindowClass") == 0);
+    if (is_sga) {
+        using SetDpiFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+        if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+            if (auto fn = reinterpret_cast<SetDpiFn>(GetProcAddress(u32, "SetProcessDpiAwarenessContext"))) {
+                fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+        }
+        const int mode = resolve_startup_display_mode_cpp();
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        const BOOL has_mon = GetMonitorInfoW(
+            MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
+        if (mode != 0 && has_mon) {
+            const RECT& m = mi.rcMonitor;
+            const int mw = m.right - m.left;
+            const int mh = m.bottom - m.top;
+            const bool topmost = (mode == 2);
+            dwStyle = WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+            dwExStyle = WS_EX_APPWINDOW | (topmost ? WS_EX_TOPMOST : 0u);
+            X = m.left;
+            Y = m.top;
+            nWidth = mw;
+            nHeight = mh;
+            HWND hwnd = g_orig_create_window_exa
+                ? g_orig_create_window_exa(dwExStyle, lpClassName, "Yellowstone - Grand Theft Auto VI",
+                    dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam)
+                : CreateWindowExA(dwExStyle, lpClassName, "Yellowstone - Grand Theft Auto VI",
+                    dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+            if (hwnd) {
+                SetWindowPos(hwnd, topmost ? HWND_TOPMOST : HWND_TOP,
+                    m.left, m.top, mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                ShowWindow(hwnd, SW_SHOW);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                plat_logf("[WINDOW] Created sgaWindowClass directly in %s (%d,%d %dx%d style=0x%08lX ex=0x%08lX) for intro & game",
+                    topmost ? "Fullscreen" : "Borderless Fullscreen",
+                    m.left, m.top, mw, mh, dwStyle, dwExStyle);
+            }
+            return hwnd;
+        }
+    }
+    return g_orig_create_window_exa
+        ? g_orig_create_window_exa(dwExStyle, lpClassName, lpWindowName, dwStyle,
+            X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam)
+        : CreateWindowExA(dwExStyle, lpClassName, lpWindowName, dwStyle,
+            X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+}
+
 } // namespace
 
 void pc_platform_set_logger(PlatformLogFn fn) {
@@ -2819,6 +2909,9 @@ uint32_t pc_platform_hook_host_loadlibrary(HMODULE host_module, HMODULE self_mod
             } else if (std::strcmp(ibn->Name, "CreateThread") == 0) {
                 replacement = reinterpret_cast<void*>(&hook_CreateThread);
                 orig_slot = reinterpret_cast<void**>(&g_orig_create_thread);
+            } else if (std::strcmp(ibn->Name, "CreateWindowExA") == 0) {
+                replacement = reinterpret_cast<void*>(&hook_CreateWindowExA);
+                orig_slot = reinterpret_cast<void**>(&g_orig_create_window_exa);
             } else if (std::strcmp(ibn->Name, "RegOpenKeyW") == 0) {
                 replacement = reinterpret_cast<void*>(&hook_RegOpenKeyW);
                 orig_slot = reinterpret_cast<void**>(&g_orig_reg_open_w);

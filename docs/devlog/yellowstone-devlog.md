@@ -66,6 +66,18 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 21 — `2026-12-09` · True Fullscreen & Borderless Fullscreen Fix (Zero Taskbar Across FoxHunt Intro & Game, `UAC_InputIndicatorOverlayWnd` Hijack Fix, Live `F10` / `Alt+Enter`)
+- **Root-caused why Fullscreen & Borderless showed the Windows Taskbar and ignored `FOXHUNT_DISPLAY_MODE`:**
+  1. **`title_window()` hijacked Windows' `UAC_InputIndicatorOverlayWnd` (`WS_EX_NOACTIVATE`):** `EnumWindows` matched the OS IME/input indicator helper window before RAGE's real `sgaWindowClass` window — because `WS_EX_NOACTIVATE` windows can never become foreground, Windows 11 always kept the Taskbar on top of both the FoxHunt intro and gameplay.
+  2. **RAGE created `sgaWindowClass` as bordered `WS_OVERLAPPEDWINDOW` (`0x14CF0000`) + `WS_EX_WINDOWEDGE` (`0x100`), and its `WndProc` ignored `WM_APP_BORDERLESS` / `Alt+Enter`:** plus `switch_borderless()` stripped `WS_OVERLAPPEDWINDOW` without setting `WS_POPUP`, and the process lacked Per-Monitor V2 DPI awareness.
+- **Fixes (`pc_platform.cpp`, `pc_runtime_dll.cpp`, `gpu_engine/src/host.rs`, `gpu_bridge/`, `launcher/`):**
+  - Enabled **Per-Monitor V2 DPI awareness** (`SetProcessDpiAwarenessContext`) on the main thread before RAGE creates its window so `rcMonitor` uses exact physical pixels on 100%–200% scaled displays.
+  - Filtered `title_window()` to skip `WS_EX_NOACTIVATE`, `WS_EX_TOOLWINDOW`, `< 200px` helper windows, and OS/IME/console classes (`UAC_InputIndicatorOverlayWnd`, `IME`, `ConsoleWindowClass`, etc.) so `sgaWindowClass` is always targeted.
+  - Added IAT **`hook_CreateWindowExA`** in `pc_platform.cpp` so `sgaWindowClass` is born directly in true **`WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN` (`0x96000000`)** over exact physical `rcMonitor` (`WS_EX_APPWINDOW` for **Borderless Fullscreen**, `WS_EX_APPWINDOW | WS_EX_TOPMOST` for **Fullscreen**) from microsecond 0 — covering **both the 12-second FoxHunt intro and the entire game** with zero taskbar and zero windowed flash.
+  - Subclassed `sgaWindowClass` (`title_subclass_proc`) to handle live **`Alt+Enter`**, live **`F10` Display Mode** switching (`Borderless Fullscreen` / `Fullscreen` / `Windowed` — no restart needed!), and **`WM_ACTIVATEAPP`** (releases `TOPMOST` cleanly on Alt-Tab and re-buries the Taskbar on refocus).
+  - Added **Fullscreen** option alongside **Borderless Fullscreen** and **Windowed** in `YellowstoneLauncher.exe` and `F10` Pause Menu.
+  - Live-verified all 3 modes (`borderless`, `fullscreen`, `windowed`) through the FoxHunt intro with `1/1` CTest and `ZERO_GAME_FILES_AUDIT=PASS`.
+
 ### Entry 20 — `2026-12-09` · Telemetry HUD Overhaul (`F3` Mini -> Expanded -> Off Cycle, Frame Gen HUD Rendering, Live Real vs Generated FPS)
 - **Wired `F3` (`VK_F3`) Hotkey & Default-Mini HUD (`gpu_engine/src/foxhunt_hud.rs`, `gpu_bridge/src/pause_menu.rs`):**
   - Root-caused `F3` doing nothing: `foxhunt_hud::cycle_mode()` existed but nothing polled `VK_F3`, and `foxhunt_hud::frame()` early-returned while Off.

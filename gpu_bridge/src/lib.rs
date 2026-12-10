@@ -476,7 +476,24 @@ pub extern "C" fn ys_gpu_bridge_init(
         if width >= 640 && height >= 360 {
             foxhunt_gpu::set_present_size(width, height);
         }
-        foxhunt_gpu::set_borderless(borderless != 0);
+        let disp_mode = match std::env::var("FOXHUNT_DISPLAY_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "windowed" | "window" => foxhunt_gpu::DISPLAY_WINDOWED,
+            "fullscreen" | "exclusive" => foxhunt_gpu::DISPLAY_FULLSCREEN,
+            "borderless" | "borderless-fullscreen" | "borderless_fullscreen" => foxhunt_gpu::DISPLAY_BORDERLESS,
+            _ => {
+                if borderless != 0 {
+                    foxhunt_gpu::DISPLAY_BORDERLESS
+                } else {
+                    foxhunt_gpu::DISPLAY_WINDOWED
+                }
+            }
+        };
+        foxhunt_gpu::set_display_mode(disp_mode);
 
         if vram_cap_bytes > 0 {
             foxhunt_gpu::cardmem::ask(Some(vram_cap_bytes));

@@ -177,6 +177,7 @@ impl ReflexMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayMode {
     Borderless,
+    Fullscreen,
     Windowed,
 }
 
@@ -184,6 +185,7 @@ impl DisplayMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Borderless => "Borderless Fullscreen",
+            Self::Fullscreen => "Fullscreen",
             Self::Windowed => "Windowed",
         }
     }
@@ -191,6 +193,7 @@ impl DisplayMode {
     pub fn env_val(self) -> &'static str {
         match self {
             Self::Borderless => "borderless",
+            Self::Fullscreen => "fullscreen",
             Self::Windowed => "windowed",
         }
     }
@@ -490,7 +493,7 @@ impl LauncherConfig {
             self.width,
             self.height,
             if self.vsync { "true" } else { "false" },
-            if self.display_mode == DisplayMode::Borderless { "true" } else { "false" },
+            if self.display_mode != DisplayMode::Windowed { "true" } else { "false" },
             self.fps_cap,
             self.vram_cap_mb,
             self.graphics_profile.texture_drop(),

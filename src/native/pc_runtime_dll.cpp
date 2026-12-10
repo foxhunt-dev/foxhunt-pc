@@ -1463,6 +1463,19 @@ HRESULT __stdcall InitializeApiImplEx(uint64_t ver, uint64_t build, uint64_t fla
     return S_OK;
 }
 HRESULT __stdcall InitializeApiImplEx2(uint64_t ver, uint64_t build, uint64_t flags, const void* opts) {
+    // Enable Per-Monitor V2 DPI awareness on the main thread before RAGE creates
+    // its Win32 window so GetMonitorInfoW/SetWindowPos use exact physical monitor
+    // pixels on 125%-200% scaled displays (prevents taskbar overlap in fullscreen).
+    static std::once_flag dpi_once;
+    std::call_once(dpi_once, []() {
+        using SetDpiFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+        if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+            if (auto fn = reinterpret_cast<SetDpiFn>(GetProcAddress(u32, "SetProcessDpiAwarenessContext"))) {
+                const BOOL ok = fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                boot_logf("[PLAT] SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) -> %d", ok ? 1 : 0);
+            }
+        }
+    });
     boot_logf("[PLAT] InitializeApiImplEx2(ver=%llu, build=%llu, flags=0x%llX, opts=%p)",
               static_cast<unsigned long long>(ver), static_cast<unsigned long long>(build),
               static_cast<unsigned long long>(flags), opts);

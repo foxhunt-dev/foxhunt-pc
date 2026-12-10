@@ -439,7 +439,7 @@ pub fn render_graphics(ui: &mut Ui, app: &mut YellowstoneApp) {
             egui::ComboBox::from_id_salt("gfx_disp")
                 .selected_text(app.cfg.display_mode.label())
                 .show_ui(ui, |ui| {
-                    for m in [DisplayMode::Borderless, DisplayMode::Windowed] {
+                    for m in [DisplayMode::Borderless, DisplayMode::Fullscreen, DisplayMode::Windowed] {
                         if ui.selectable_value(&mut app.cfg.display_mode, m, m.label()).changed() {
                             app.cfg.preset = GpuPreset::Custom;
                             changed = true;

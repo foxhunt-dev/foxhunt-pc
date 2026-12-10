@@ -137,8 +137,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, on_background_thread, on_every_report, on_failure, on_frame_thread, on_report,
-    set_background_core_count, set_borderless,
+    DISPLAY_BORDERLESS, DISPLAY_FULLSCREEN, DISPLAY_WINDOWED, alt_enter, on_background_thread,
+    on_every_report, on_failure, on_frame_thread, on_report, set_background_core_count,
+    set_borderless, set_display_mode,
 };
 
 /// Whether the active host D3D12 adapter is an AMD Radeon GPU (`VendorId == 0x1002`).

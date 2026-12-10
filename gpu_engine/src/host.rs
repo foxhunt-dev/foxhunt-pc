@@ -15862,9 +15862,13 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
-            Some(hwnd) => hwnd,
-            None => window(width, height)?,
+        enable_per_monitor_dpi_v2();
+        let (hwnd, is_title_hwnd) = match title_window() {
+            Some(hwnd) => {
+                subclass_title_window(hwnd, width, height);
+                (hwnd, true)
+            }
+            None => (window(width, height)?, false),
         };
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
@@ -15929,28 +15933,29 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`FOXHUNT_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // asynchronously via PostMessageW to the window thread so we never deadlock the
-            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("FOXHUNT_DISPLAY_MODE")
-                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
+            // Apply startup display mode (`FOXHUNT_DISPLAY_MODE=borderless|fullscreen|windowed`).
+            // For our own `make_window()`, it already started in true borderless/fullscreen;
+            // for RAGE's own title HWND (`is_title_hwnd`), apply style/bounds asynchronously
+            // (`SWP_ASYNCWINDOWPOS`) immediately so it covers the full monitor & hides the
+            // taskbar BEFORE Frame 1 of the FoxHunt intro without deadlocking RAGE's UI thread,
+            // AND post `WM_APP_*` so our subclass finalizes focus as soon as RAGE pumps messages.
+            let startup_mode = resolve_startup_display_mode();
+            if is_title_hwnd && startup_mode != DISPLAY_WINDOWED {
+                let msg = if startup_mode == DISPLAY_FULLSCREEN {
+                    WM_APP_FULLSCREEN
+                } else {
+                    WM_APP_BORDERLESS
+                };
+                let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
+                tracing::info!(
+                    mode = display_mode_name(startup_mode),
+                    "display mode: queued full-monitor borderless/fullscreen on title window thread"
+                );
+            } else if startup_mode != DISPLAY_WINDOWED {
+                tracing::info!(
+                    mode = display_mode_name(startup_mode),
+                    "display mode: fullscreen/borderless active from Frame 0"
+                );
             }
             let copy = self.new_list()?;
             copy.close();
@@ -15976,8 +15981,11 @@ impl Host {
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
+/// A visible top-level application window of this process: the one the title made,
+/// if it made one. Ignores terminal/console windows and Windows OS helper/overlay
+/// windows (such as `UAC_InputIndicatorOverlayWnd`, IME, `WS_EX_NOACTIVATE`,
+/// `WS_EX_TOOLWINDOW`, or tiny helper windows) so we never hijack a non-activatable
+/// OS overlay window as our swapchain target.
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
@@ -15987,6 +15995,30 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if (ex & (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0)) != 0 {
+                    return true.into();
+                }
+                let mut cr = RECT::default();
+                if GetClientRect(hwnd, &mut cr).is_err()
+                    || (cr.right - cr.left) < 200
+                    || (cr.bottom - cr.top) < 200
+                {
+                    return true.into();
+                }
+                let mut cls = [0u16; 64];
+                let len = GetClassNameW(hwnd, &mut cls) as usize;
+                let name = String::from_utf16_lossy(&cls[..len]);
+                if name == "ConsoleWindowClass"
+                    || name == "CASCADIA_HOSTING_WINDOW_CLASS"
+                    || name == "PseudoConsoleWindow"
+                    || name == "UAC_InputIndicatorOverlayWnd"
+                    || name == "IME"
+                    || name == "MSCTFIME UI"
+                    || name == "Default IME"
+                {
+                    return true.into();
+                }
                 *(found.0 as *mut Option<HWND>) = Some(hwnd);
                 return false.into();
             }
@@ -16732,9 +16764,13 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
         .name("foxhunt-window".into())
         .spawn(move || {
             let made = make_window(width, height);
-            let ok = made.is_ok();
+            let hwnd_ok = made.as_ref().ok().copied();
             let _ = sender.send(made.map(|h| h.0 as usize));
-            if ok {
+            if let Some(hwnd) = hwnd_ok {
+                // Show & activate AFTER unblocking `presenter()` so cross-thread
+                // Win32 activation messages (`WM_ACTIVATEAPP`) can never deadlock
+                // against the calling thread.
+                show_startup_window(hwnd);
                 pump();
             }
         })
@@ -16743,6 +16779,106 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
         .recv()
         .map_err(|_| windows::core::Error::empty())??;
     Ok(HWND(hwnd as *mut _))
+}
+
+static TITLE_SUBCLASSED_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TITLE_PREV_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+extern "system" fn title_subclass_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
+        return LRESULT(0);
+    }
+    if message == WM_ACTIVATEAPP {
+        handle_activate_app(hwnd, wparam.0 != 0);
+    }
+    let prev = TITLE_PREV_WNDPROC.load(Ordering::Acquire);
+    if prev != 0 {
+        // SAFETY: `prev` is the original WNDPROC returned by `SetWindowLongPtrW(GWLP_WNDPROC)`.
+        let prev_fn: WNDPROC = unsafe { std::mem::transmute(prev) };
+        return unsafe { CallWindowProcW(prev_fn, hwnd, message, wparam, lparam) };
+    }
+    // SAFETY: fallback default window proc.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Subclasses an existing title-created HWND so our display-mode messages
+/// (`WM_APP_BORDERLESS`, `WM_APP_FULLSCREEN`, `WM_APP_WINDOWED`), `Alt+Enter`,
+/// and `WM_ACTIVATEAPP` taskbar-hiding work seamlessly on RAGE's own window.
+/// Never calls `GetWindowTextW` (which sends synchronous cross-thread `WM_GETTEXT`
+/// and can deadlock if the title's UI thread is waiting on `PresentX`).
+fn subclass_title_window(hwnd: HWND, width: u32, height: u32) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let raw = hwnd.0 as usize;
+    if raw == 0 || TITLE_SUBCLASSED_HWND.swap(raw, Ordering::AcqRel) == raw {
+        return;
+    }
+    // SAFETY: subclassing a top-level window belonging to our own process using
+    // strictly non-message-sending kernel queries (`GetClassNameW`, `GetWindowRect`).
+    unsafe {
+        let mut cls = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cls) as usize;
+        let cls_name = String::from_utf16_lossy(&cls[..clen]);
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut wr);
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        // If `hook_CreateWindowExA` already birthed `sgaWindowClass` directly in
+        // full-monitor WS_POPUP borderless/fullscreen, pre-populate `WINDOWED` with
+        // a clean centered windowed restore placement so Alt+Enter & F10 can drop
+        // cleanly back to Windowed anytime.
+        if (style & WS_POPUP.0) != 0 {
+            let mut adj = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+            let _ = AdjustWindowRect(&mut adj, WS_OVERLAPPEDWINDOW, false);
+            let win_w = adj.right - adj.left;
+            let win_h = adj.bottom - adj.top;
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let (wx, wy) = if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+                let work = monitor.rcWork;
+                (
+                    work.left + ((work.right - work.left) - win_w).max(0) / 2,
+                    work.top + ((work.bottom - work.top) - win_h).max(0) / 2,
+                )
+            } else {
+                (100, 100)
+            };
+            let placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                showCmd: SW_SHOWNORMAL.0 as u32,
+                rcNormalPosition: RECT { left: wx, top: wy, right: wx + win_w, bottom: wy + win_h },
+                ..Default::default()
+            };
+            *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+                hwnd: raw,
+                style: (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize,
+                ex_style: WS_EX_APPWINDOW.0 as isize,
+                placement,
+                topmost_when_active: (ex & WS_EX_TOPMOST.0) != 0,
+            });
+        }
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, title_subclass_proc as *const () as isize);
+        if prev != 0 && prev != (title_subclass_proc as *const () as isize) {
+            TITLE_PREV_WNDPROC.store(prev, Ordering::Release);
+            tracing::info!(
+                hwnd = format_args!("{:#x}", raw),
+                class = %cls_name,
+                rect = format_args!("({},{})-({},{})", wr.left, wr.top, wr.right, wr.bottom),
+                style = format_args!("{:#010x}", style),
+                ex_style = format_args!("{:#010x}", ex),
+                "window: subclassed title HWND for borderless/fullscreen, Alt+Enter, and taskbar hiding"
+            );
+        } else {
+            tracing::warn!(
+                hwnd = format_args!("{:#x}", raw),
+                class = %cls_name,
+                "window: failed to subclass title HWND"
+            );
+        }
+    }
 }
 
 extern "system" fn window_proc(
@@ -16754,33 +16890,85 @@ extern "system" fn window_proc(
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
+    if message == WM_ACTIVATEAPP {
+        handle_activate_app(hwnd, wparam.0 != 0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-/// For the procedure of a window (the title's, through `foxhunt-hle`, or
-/// ours), before anything else sees `message`: true if it is Alt+Enter in
-/// the window the picture is shown in, which then goes no further. The key
-/// switches that window between how it was and a borderless window over
-/// its monitor ([`switch_borderless`]). The swap chain is not touched: its
-/// buffers keep the title's size and stretch to the window, as they do to
-/// a window of any size, so neither the copy into them nor frame
-/// generation (made for the picture's size) is told anything.
-/// Private message posted from the render thread to switch `hwnd` to
-/// borderless fullscreen safely on its own Win32 message-loop thread.
-const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
-/// The window back as it was, if it is borderless ([`set_borderless`]).
-const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+/// Display modes supported by the native PC presentation window.
+pub const DISPLAY_WINDOWED: u8 = 0;
+pub const DISPLAY_BORDERLESS: u8 = 1;
+pub const DISPLAY_FULLSCREEN: u8 = 2;
 
-/// Makes the shown window borderless over its monitor (`on`) or puts it
-/// back as it was, as Alt+Enter does, on the window's own thread. False if
-/// no window is shown yet.
-pub fn set_borderless(on: bool) -> bool {
+/// Desired display mode (`u8::MAX` = not explicitly requested via API yet).
+static WANT_DISPLAY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+fn display_mode_name(mode: u8) -> &'static str {
+    match mode {
+        DISPLAY_WINDOWED => "windowed",
+        DISPLAY_FULLSCREEN => "fullscreen",
+        _ => "borderless",
+    }
+}
+
+/// Enables Per-Monitor V2 DPI awareness once for the process so `GetMonitorInfoW`
+/// and `SetWindowPos` operate in true physical pixels (never DWM-virtualized,
+/// preventing the Windows taskbar from peeking over borderless/fullscreen windows
+/// on 125%–200% scaled displays).
+fn enable_per_monitor_dpi_v2() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        }
+        /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+        const PER_MONITOR_V2: isize = -4;
+        // SAFETY: plain process-level DPI awareness opt-in before window creation.
+        let ok = unsafe { SetProcessDpiAwarenessContext(PER_MONITOR_V2) };
+        tracing::info!(dpi_per_monitor_v2 = (ok != 0), "window: requested Per-Monitor V2 DPI awareness");
+    });
+}
+
+fn resolve_startup_display_mode() -> u8 {
+    if let Ok(raw) = std::env::var("FOXHUNT_DISPLAY_MODE").or_else(|_| std::env::var("DARNER_DISPLAY_MODE")) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "windowed" | "window" => return DISPLAY_WINDOWED,
+            "fullscreen" | "exclusive" | "exclusive-fullscreen" => return DISPLAY_FULLSCREEN,
+            "borderless" | "borderless-fullscreen" | "borderless_fullscreen" => return DISPLAY_BORDERLESS,
+            _ => {}
+        }
+    }
+    let stored = WANT_DISPLAY_MODE.load(Ordering::Acquire);
+    if stored != u8::MAX {
+        return stored.min(DISPLAY_FULLSCREEN);
+    }
+    DISPLAY_BORDERLESS
+}
+
+/// Private messages posted from any thread to change the presentation window's
+/// display mode safely on its own Win32 message-loop thread.
+const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+const WM_APP_FULLSCREEN: u32 = 0x8000 + 0x4E;
+
+/// Sets the display mode (`DISPLAY_WINDOWED = 0`, `DISPLAY_BORDERLESS = 1`,
+/// `DISPLAY_FULLSCREEN = 2`). Always remembered for startup even if called before
+/// the presentation window exists; if a window is already shown, switches live.
+pub fn set_display_mode(mode: u8) -> bool {
+    let mode = mode.min(DISPLAY_FULLSCREEN);
+    WANT_DISPLAY_MODE.store(mode, Ordering::Release);
     let hwnd = SHOWN_IN.load(Ordering::Acquire);
     if hwnd == 0 {
-        return false;
+        return true;
     }
-    let message = if on { WM_APP_BORDERLESS } else { WM_APP_WINDOWED };
+    let message = match mode {
+        DISPLAY_WINDOWED => WM_APP_WINDOWED,
+        DISPLAY_FULLSCREEN => WM_APP_FULLSCREEN,
+        _ => WM_APP_BORDERLESS,
+    };
     // SAFETY: a plain post to the window the swap chain was made for.
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -16793,17 +16981,23 @@ pub fn set_borderless(on: bool) -> bool {
     }
 }
 
+/// Makes the shown window borderless over its monitor (`on`) or puts it
+/// back as it was, as Alt+Enter does, on the window's own thread.
+pub fn set_borderless(on: bool) -> bool {
+    set_display_mode(if on { DISPLAY_BORDERLESS } else { DISPLAY_WINDOWED })
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
-        }
+        apply_display_mode(HWND(hwnd), DISPLAY_BORDERLESS);
+        return true;
+    }
+    if message == WM_APP_FULLSCREEN {
+        apply_display_mode(HWND(hwnd), DISPLAY_FULLSCREEN);
         return true;
     }
     if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            switch_borderless(HWND(hwnd));
-        }
+        apply_display_mode(HWND(hwnd), DISPLAY_WINDOWED);
         return true;
     }
     // Alt held: bit 29 of the key's flags.
@@ -16822,17 +17016,21 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd));
+        let is_fs = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let next = if is_fs { DISPLAY_WINDOWED } else { DISPLAY_BORDERLESS };
+        WANT_DISPLAY_MODE.store(next, Ordering::Release);
+        apply_display_mode(HWND(hwnd), next);
     }
     true
 }
 
-/// How a window was before [`switch_borderless`] made it cover its monitor.
+/// How a window was before entering borderless/fullscreen mode.
 struct Windowed {
     hwnd: usize,
     style: isize,
     ex_style: isize,
     placement: WINDOWPLACEMENT,
+    topmost_when_active: bool,
 }
 
 // SAFETY: a window's handle as a number and plain values.
@@ -16840,70 +17038,174 @@ unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
-/// Makes `hwnd` a borderless window over the monitor it is on, or, if it
-/// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND) {
+/// Keeps the taskbar buried behind fullscreen/borderless windows when active
+/// and releases `HWND_TOPMOST` cleanly on Alt-Tab so other apps can come forward.
+fn handle_activate_app(hwnd: HWND, active: bool) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    // Not held while the window is moved: that sends it messages.
-    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    // SAFETY: our caller's window, on its own thread; plain calls on it.
+    let info = {
+        let g = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .filter(|w| w.hwnd == hwnd.0 as usize)
+            .map(|w| w.topmost_when_active)
+    };
+    let Some(topmost_when_active) = info else {
+        return;
+    };
+    // SAFETY: called on the window's own thread in response to WM_ACTIVATEAPP.
     unsafe {
-        if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
-            let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn.
+        if active {
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+                let m = monitor.rcMonitor;
+                let z = if topmost_when_active { HWND_TOPMOST } else { HWND_TOP };
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(z),
+                    m.left,
+                    m.top,
+                    m.right - m.left,
+                    m.bottom - m.top,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+            }
+        } else if topmost_when_active {
             let _ = SetWindowPos(
                 hwnd,
-                None,
+                Some(HWND_NOTOPMOST),
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
-            tracing::debug!("Alt+Enter: the window is back as it was");
+        }
+    }
+}
+
+/// Switches `hwnd` cleanly between Windowed, Borderless Fullscreen (`WS_POPUP`
+/// over full `rcMonitor`, zero taskbar), and Fullscreen (`WS_POPUP` + active
+/// `HWND_TOPMOST` over full `rcMonitor`). Must run on the window's thread.
+fn apply_display_mode(hwnd: HWND, target_mode: u8) {
+    apply_display_mode_flags(hwnd, target_mode, false);
+}
+
+fn apply_display_mode_flags(hwnd: HWND, target_mode: u8, async_pos: bool) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // SAFETY: our window; plain Win32 calls.
+    unsafe {
+        let extra = if async_pos { SWP_ASYNCWINDOWPOS } else { SET_WINDOW_POS_FLAGS(0) };
+        if target_mode == DISPLAY_WINDOWED {
+            let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
+                let restore_style = (was.style & !(WS_POPUP.0 as isize))
+                    | (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize;
+                let restore_ex = was.ex_style & !(WS_EX_TOPMOST.0 as isize);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, restore_style);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restore_ex);
+                let _ = SetWindowPlacement(hwnd, &was.placement);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | extra,
+                );
+                tracing::info!("display mode: switched to Windowed");
+            }
             return;
         }
-        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+
+        let topmost = target_mode == DISPLAY_FULLSCREEN;
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
-            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+            tracing::warn!("display mode: could not query monitor info; window stays as-is");
             return;
         }
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
-        let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
+
+        // Preserve original windowed placement if we aren't already in fullscreen/borderless.
+        {
+            let mut guard = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
+                existing.topmost_when_active = topmost;
+            } else {
+                let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    *guard = Some(Windowed {
+                        hwnd: hwnd.0 as usize,
+                        style,
+                        ex_style,
+                        placement,
+                        topmost_when_active: topmost,
+                    });
+                }
+            }
+        }
+
+        // True Windows 10/11 taskbar-hiding borderless fullscreen requires WS_POPUP
+        // (not bare WS_OVERLAPPED=0) with zero frame/edge bits, exact physical rcMonitor
+        // bounds, and foreground activation.
+        let strip_style = (WS_OVERLAPPEDWINDOW | WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME
+            | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_MAXIMIZE | WS_MINIMIZE)
+            .0 as isize;
+        let strip_ex = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE
+            | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            .0 as isize;
+        let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_style = (cur_style & !strip_style)
+            | (WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN).0 as isize;
+        let new_ex = (cur_ex & !strip_ex)
+            | WS_EX_APPWINDOW.0 as isize
+            | if topmost { WS_EX_TOPMOST.0 as isize } else { 0 };
+        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+
         let m = monitor.rcMonitor;
+        let z = if topmost { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            Some(z),
             m.left,
             m.top,
             m.right - m.left,
             m.bottom - m.top,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | extra,
         );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
-        tracing::debug!(
+        if async_pos {
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        tracing::info!(
+            mode = display_mode_name(target_mode),
             left = m.left,
             top = m.top,
             width = m.right - m.left,
             height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
+            style = format_args!("{:#010x}", new_style as u32),
+            ex_style = format_args!("{:#010x}", new_ex as u32),
+            async_pos,
+            "display mode: covering full monitor without taskbar"
         );
     }
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint,
+    };
+    enable_per_monitor_dpi_v2();
     const CLASS: PCWSTR = w!("foxhunt");
-    // SAFETY: registers our class once and creates a window of it.
+    let startup_mode = resolve_startup_display_mode();
+    // SAFETY: registers our class once and creates a window directly in the requested mode.
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSEXW {
@@ -16912,30 +17214,146 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
         RegisterClassExW(&class);
-        let mut rect = RECT {
+
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let has_mon = GetMonitorInfoW(
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+            &mut monitor,
+        )
+        .as_bool();
+
+        // Compute clean centered windowed rectangle (used either for Windowed startup
+        // or as the Alt+Enter / F10 restoration rect when starting Borderless/Fullscreen).
+        let mut adj = RECT {
             left: 0,
             top: 0,
             right: width as i32,
             bottom: height as i32,
         };
-        AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let _ = AdjustWindowRect(&mut adj, WS_OVERLAPPEDWINDOW, false);
+        let win_w = adj.right - adj.left;
+        let win_h = adj.bottom - adj.top;
+        let (win_x, win_y) = if has_mon {
+            let work = monitor.rcWork;
+            let cx = work.left + ((work.right - work.left) - win_w).max(0) / 2;
+            let cy = work.top + ((work.bottom - work.top) - win_h).max(0) / 2;
+            (cx, cy)
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        };
+
+        if startup_mode != DISPLAY_WINDOWED && has_mon {
+            let m = monitor.rcMonitor;
+            let mw = m.right - m.left;
+            let mh = m.bottom - m.top;
+            let topmost = startup_mode == DISPLAY_FULLSCREEN;
+            // Create hidden first (no WS_VISIBLE) so `CreateWindowExW` never sends
+            // synchronous cross-thread `WM_ACTIVATEAPP` while `presenter()` is
+            // blocked waiting on `receiver.recv()`. `show_startup_window()` reveals
+            // and activates it immediately after `sender.send()`.
+            let style = WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+            let ex_style = if topmost {
+                WS_EX_APPWINDOW | WS_EX_TOPMOST
+            } else {
+                WS_EX_APPWINDOW
+            };
+            let hwnd = CreateWindowExW(
+                ex_style,
+                CLASS,
+                w!("Yellowstone — Grand Theft Auto VI"),
+                style,
+                m.left,
+                m.top,
+                mw,
+                mh,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+
+            let restore_rect = RECT {
+                left: win_x,
+                top: win_y,
+                right: win_x + win_w,
+                bottom: win_y + win_h,
+            };
+            let placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                showCmd: SW_SHOWNORMAL.0 as u32,
+                rcNormalPosition: restore_rect,
+                ..Default::default()
+            };
+            *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+                hwnd: hwnd.0 as usize,
+                style: (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize,
+                ex_style: WS_EX_APPWINDOW.0 as isize,
+                placement,
+                topmost_when_active: topmost,
+            });
+            tracing::info!(
+                mode = display_mode_name(startup_mode),
+                left = m.left,
+                top = m.top,
+                width = mw,
+                height = mh,
+                style = format_args!("{:#010x}", (style | WS_VISIBLE).0),
+                ex_style = format_args!("{:#010x}", ex_style.0),
+                "window: created directly in full-monitor borderless/fullscreen for intro & game"
+            );
+            return Ok(hwnd);
+        }
+
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_APPWINDOW,
             CLASS,
-            w!("foxhunt"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            w!("Yellowstone — Grand Theft Auto VI"),
+            WS_OVERLAPPEDWINDOW,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             None,
             None,
             Some(instance.into()),
             None,
         )
+    }
+}
+
+/// Reveals and activates our newly created window on `foxhunt-window` right after
+/// `sender.send()` has unblocked `presenter()`. Uses `SWP_ASYNCWINDOWPOS` +
+/// `ShowWindowAsync` so it can never deadlock a non-pumping thread while still
+/// placing our `WS_POPUP` fullscreen window directly above the taskbar before
+/// Frame 1 of the FoxHunt intro.
+fn show_startup_window(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let startup_mode = resolve_startup_display_mode();
+    // SAFETY: our own window on its own message thread.
+    unsafe {
+        if startup_mode != DISPLAY_WINDOWED {
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+                let m = monitor.rcMonitor;
+                let z = if startup_mode == DISPLAY_FULLSCREEN { HWND_TOPMOST } else { HWND_TOP };
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(z),
+                    m.left,
+                    m.top,
+                    m.right - m.left,
+                    m.bottom - m.top,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+        let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
