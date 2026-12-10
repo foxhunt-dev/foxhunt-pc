@@ -1118,7 +1118,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     list.mark_gpu_op();
-    record(&list.list7, &[wait.global()], &[], &[]);
+    list.cmd_enhanced_barriers(&[wait.global()], &[], &[]);
     if matches!(wait, Wait::ClampAfter | Wait::IndirectAfterUav) {
         list.note_orders_indirect();
     }
@@ -1156,7 +1156,13 @@ fn compact_entries(kept: &mut Vec<Global>, buffers: &mut Vec<Buffer>) {
         if wider == ACCESS_NO_ACCESS {
             return false;
         }
-        wider == ACCESS_COMMON || (wider & narrower) == narrower
+        if wider == ACCESS_COMMON {
+            return true;
+        }
+        if narrower == ACCESS_COMMON {
+            return false;
+        }
+        (wider & narrower) == narrower
     }
     #[inline]
     fn subsumes(a: Global, b: Global) -> bool {
@@ -1387,6 +1393,29 @@ impl Pending {
         self.clear();
     }
 
+    /// Compacts queued entries in place without recording to D3D12 (for
+    /// deferred barrier-only lists merged at submission).
+    pub(crate) fn compact_keep(&mut self) {
+        if self.calls > 1 {
+            compact_entries(&mut self.kept, &mut self.buffers);
+            self.calls = 1;
+        }
+    }
+
+    /// Compacts queued entries, hands them to `f`, and clears the pending queue.
+    pub(crate) fn drain_compacted(&mut self, f: impl FnOnce(&[Global], &[Buffer], &[Texture])) {
+        if self.is_empty() {
+            return;
+        }
+        if self.calls > 1 {
+            compact_entries(&mut self.kept, &mut self.buffers);
+        }
+        if !self.is_empty() {
+            f(&self.kept, &self.buffers, &self.textures);
+        }
+        self.clear();
+    }
+
     /// Records barriers into `list7` on the worker thread while keeping the
     /// entries intact so `Host::submit` can either reuse `list7` directly (when
     /// standalone) or coalesce with adjacent barrier-only lists (when 2+ run back-to-back).
@@ -1425,13 +1454,13 @@ impl MergedBarriers {
     pub(crate) fn push(
         &mut self,
         p: &Pending,
-        cmd: &windows::Win32::Graphics::Direct3D12::ID3D12CommandList,
+        cmd: Option<&windows::Win32::Graphics::Direct3D12::ID3D12CommandList>,
     ) {
         if p.is_empty() {
             return;
         }
         if self.count == 0 {
-            self.single_cmd = Some(cmd.clone());
+            self.single_cmd = cmd.cloned();
         } else {
             self.single_cmd = None;
         }
@@ -1471,7 +1500,7 @@ impl MergedBarriers {
 /// One `Barrier` call of the global barriers `globals`, targeted buffer
 /// barriers `buffers`, and texture barriers `textures` (not all empty), a
 /// group of each kind there is.
-fn record(
+pub(crate) fn record(
     list7: &ID3D12GraphicsCommandList7,
     globals: &[Global],
     buffers: &[Buffer],
@@ -1565,7 +1594,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
                 list.mark_gpu_op();
-                record(&list.list7, &read.kept, &read.buffers, &read.textures);
+                list.cmd_enhanced_barriers(&read.kept, &read.buffers, &read.textures);
                 #[cfg(feature = "diagnostics")]
                 recorded(list, stats::SITE_TITLE);
                 if read.orders_indirect {
@@ -1627,7 +1656,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     list.mark_gpu_op();
-    record(&list.list7, &[FULL], &[], &[]);
+    list.cmd_enhanced_barriers(&[FULL], &[], &[]);
     list.note_orders_indirect();
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);

@@ -167,12 +167,9 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-    // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+    list.cmd_enhanced_barriers(&[], &[], std::slice::from_ref(&to));
+    list.cmd_copy_resource(&copy, texture);
+    list.cmd_enhanced_barriers(&[], &[], std::slice::from_ref(&back));
     list.keep(&copy);
     // The host copy outlives the title's release of its resource until the
     // list has run.

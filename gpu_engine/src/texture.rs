@@ -167,22 +167,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
-    let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: index as u32,
-        },
-    };
-    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
-    };
     let (common, read, written) = (
         D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -224,24 +208,33 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
-    unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
-        }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
-        }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+    list.cmd_resource_barriers(&[crate::host::transition(&through.buffer, common, written)]);
+    for (index, (of_written, _)) in through.parts.iter().enumerate() {
+        list.cmd_copy_texture_region(
+            &through.buffer,
+            crate::cmdstream::TexLoc::Placed(*of_written),
+            0,
+            0,
+            0,
+            from,
+            crate::cmdstream::TexLoc::Subresource(index as u32),
+            None,
+        );
     }
+    list.cmd_resource_barriers(&[crate::host::transition(&through.buffer, written, read)]);
+    for (index, (_, of_read)) in through.parts.iter().enumerate() {
+        list.cmd_copy_texture_region(
+            to,
+            crate::cmdstream::TexLoc::Subresource(index as u32),
+            0,
+            0,
+            0,
+            &through.buffer,
+            crate::cmdstream::TexLoc::Placed(*of_read),
+            None,
+        );
+    }
+    list.cmd_resource_barriers(&[crate::host::transition(&through.buffer, read, common)]);
     list.keep(&through.buffer);
     true
 }

@@ -284,12 +284,8 @@ impl Queries {
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
-        // SAFETY: an open list; our heap, the slot begun on it.
         list.mark_gpu_op();
-        unsafe {
-            list.list
-                .EndQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
-        };
+        list.cmd_end_query(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK);
         for q in &mut self.open {
             q.segments += 1;
             q.slots.push(slot);
@@ -320,13 +316,8 @@ impl Queries {
             SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
         }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
-        // SAFETY: an open list and our heap; no other host occlusion query
-        // is active on it.
         list.mark_gpu_op();
-        unsafe {
-            list.list
-                .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
-        };
+        list.cmd_begin_query(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK);
         self.segment = Some(slot);
     }
 }
@@ -568,12 +559,14 @@ pub(crate) fn close(list: &crate::host::HostList) {
         if from >= used {
             break;
         }
-        // SAFETY: an open list; our heap and read-back buffer, the slots
-        // begun and ended on this list.
-        unsafe {
-            list.list
-                .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, (used - from).min(CHUNK), &chunk.back, 0)
-        };
+        list.cmd_resolve_query_data(
+            &chunk.heap,
+            D3D12_QUERY_TYPE_OCCLUSION,
+            0,
+            (used - from).min(CHUNK),
+            &chunk.back,
+            0,
+        );
     }
 }
 

@@ -1031,7 +1031,7 @@ pub(crate) fn play_once(
                     break;
                 };
                 copy.reset();
-                let list = &copy.list;
+                let list = copy.direct_list();
                 list.ResourceBarrier(&[transition(
                     &back,
                     D3D12_RESOURCE_STATE_PRESENT,
@@ -1149,8 +1149,8 @@ mod tests {
             unsafe {
                 list.reset();
                 list.mark_gpu_op();
-                assert!(record_frame(host, &list.list, &rt, format, w, h, t, 0.0, bar_a, prog));
-                list.list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                assert!(record_frame(host, list.direct_list(), &rt, format, w, h, t, 0.0, bar_a, prog));
+                list.direct_list().ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let dst = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&rb),
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -1172,8 +1172,8 @@ mod tests {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
-                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-                list.list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                list.direct_list().CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.direct_list().ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                 list.close();
                 host.execute(&[&list]);
 

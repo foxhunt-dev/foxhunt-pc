@@ -284,7 +284,7 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        marked(list.direct_list(), &list.zones, key, scope, name());
     }
 }
 
@@ -332,7 +332,7 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
-    close_on(&list.list, &list.zones);
+    close_on(list.direct_list(), &list.zones);
 }
 
 /// [`close`] of `list`, whose marks are `zones`.

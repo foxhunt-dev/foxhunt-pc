@@ -6,7 +6,6 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory4,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::Interface;
 
 const SIZE: usize = 64 * 1024;
 const TAIL: usize = SIZE - 4;
@@ -137,11 +136,11 @@ fn run_writes(
     let init = host.new_list().unwrap();
     // SAFETY: the open list and both buffers are live and hold SIZE bytes.
     unsafe {
-        init.list
+        init.direct_list()
             .CopyBufferRegion(&shadow.buffer, 0, &seed, 0, SIZE as u64)
     };
     init.close();
-    gpu_finished(host, queue, &[Some(init.list.cast().unwrap())]);
+    gpu_finished(host, queue, &[Some(init.cmd_list.clone())]);
 
     let mut payload = [0x42; SIZE];
     payload[..4].copy_from_slice(&HEADWORD);
@@ -156,7 +155,7 @@ fn run_writes(
                 // SAFETY: the list is open, both buffers live through the
                 // submission, and the ranges lie inside the buffers.
                 unsafe {
-                    list.list.CopyBufferRegion(
+                    list.direct_list().CopyBufferRegion(
                         &shadow.buffer,
                         offset as u64,
                         &source,
@@ -174,7 +173,7 @@ fn run_writes(
     let runs: Vec<_> = lists.iter().collect();
     let mut merged = crate::barriers::MergedBarriers::default();
     let behind = copyback::behind(host, &runs, number, &mut Vec::new(), &mut merged).expect("readback commands");
-    let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
+    let mut commands: Vec<_> = lists.iter().map(|l| Some(l.cmd_list.clone())).collect();
     commands.push(Some(behind));
     gpu_finished(host, queue, &commands);
     after_gpu();

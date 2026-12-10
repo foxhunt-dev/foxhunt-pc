@@ -378,7 +378,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             list.mark_gpu_op();
-            d.command_list = list.list.as_raw();
+            d.command_list = list.direct_list().as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {

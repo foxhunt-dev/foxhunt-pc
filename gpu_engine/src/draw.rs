@@ -2310,21 +2310,14 @@ impl Sent {
         }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
-        let l = &list.list;
-        // SAFETY: the caller's.
-        unsafe {
-            match (kind, compute) {
-                (Arg::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
-                (Arg::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
-                (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
-                (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
-                (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
-                (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
-                (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Constants, _) => unreachable!("constants are set whole (Sent::constants)"),
-            }
-        }
+        let cmd_kind = match kind {
+            Arg::Srv => 0u8,
+            Arg::Cbv => 1,
+            Arg::Uav => 2,
+            Arg::Table => 3,
+            Arg::Constants => unreachable!("constants are set whole (Sent::constants)"),
+        };
+        list.cmd_set_root_addr(compute, cmd_kind, param, value);
     }
 
     /// Sets the constants `values` for root parameter `param`, skipping the
@@ -2352,32 +2345,15 @@ impl Sent {
             while last > first && prev[last] == values[last] {
                 last -= 1;
             }
-            let count = (last - first + 1) as u32;
             had.words.copy_range(first, &values[first..=last]);
             add(N::RootConstants, 1);
-            let l = &list.list;
-            // SAFETY: the caller's; `first..=last` lies within `param`'s dwords.
-            unsafe {
-                if compute {
-                    l.SetComputeRoot32BitConstants(param, count, values.as_ptr().add(first).cast(), first as u32);
-                } else {
-                    l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().add(first).cast(), first as u32);
-                }
-            }
+            list.cmd_set_root_consts(compute, param, &values[first..=last], first as u32);
             return;
         }
         had.kind = Arg::Constants as u8;
         had.words.set(values);
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
-        unsafe {
-            if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
-            } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
-            }
-        }
+        list.cmd_set_root_consts(compute, param, values, 0);
     }
 }
 
@@ -2593,11 +2569,7 @@ impl State {
             }
             t => t,
         };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        list.cmd_ia_set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY(host as i32));
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2841,8 +2813,9 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
-        let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
-        rtvs.clear();
+        let mut rtv_specs: [(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>); 8] =
+            std::array::from_fn(|_| (None, None));
+        let mut rtv_len = 0usize;
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -2854,15 +2827,21 @@ impl State {
                 let null = record
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if let Some(desc) = null {
-                    rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
+                if let Some(desc) = null
+                    && rtv_len < rtv_specs.len()
+                {
+                    rtv_specs[rtv_len] = (None, Some(desc));
+                    rtv_len += 1;
                 }
                 continue;
             };
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            if rtv_len < rtv_specs.len() {
+                rtv_specs[rtv_len] = (Some(texture), record.desc());
+                rtv_len += 1;
+            }
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -2875,19 +2854,10 @@ impl State {
             self.host_dsv_mode = if self.depth_state == DEPTH_READ { 1 } else { 0 };
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, dsv_desc.as_ref()))
+            Some((texture, dsv_desc))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
-        self.scratch.rtvs = rtvs;
+        list.cmd_om_set_render_targets(host, &rtv_specs[..rtv_len], dsv);
     }
 
     /// Re-binds the current render targets with a host DSV mode matching what
@@ -2904,19 +2874,26 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
-        rtvs.clear();
+        let mut rtv_specs: [(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>); 8] =
+            std::array::from_fn(|_| (None, None));
+        let mut rtv_len = 0usize;
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 let null = record
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if let Some(desc) = null {
-                    rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
+                if let Some(desc) = null
+                    && rtv_len < rtv_specs.len()
+                {
+                    rtv_specs[rtv_len] = (None, Some(desc));
+                    rtv_len += 1;
                 }
                 continue;
             };
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            if rtv_len < rtv_specs.len() {
+                rtv_specs[rtv_len] = (Some(texture), record.desc());
+                rtv_len += 1;
+            }
         }
         let dsv = if mode == 2 {
             None
@@ -2926,23 +2903,14 @@ impl State {
                 let dsv_desc = record.depth_desc();
                 if mode == 1 {
                     let ro = readonly_dsv_desc(texture, dsv_desc.as_ref());
-                    Some(host.dsv(texture, ro.as_ref().or(dsv_desc.as_ref())))
+                    Some((texture, ro.or(dsv_desc)))
                 } else {
-                    Some(host.dsv(texture, dsv_desc.as_ref()))
+                    Some((texture, dsv_desc))
                 }
             })
         };
         self.host_dsv_mode = mode;
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
-        self.scratch.rtvs = rtvs;
+        list.cmd_om_set_render_targets(host, &rtv_specs[..rtv_len], dsv);
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -3057,8 +3025,7 @@ impl State {
         } else {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
-            // SAFETY: an open list.
-            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            list.cmd_om_clear_render_targets();
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
@@ -3266,7 +3233,6 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
-        let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
@@ -3310,11 +3276,8 @@ impl State {
                 };
                 self.input_copies.push((false, shadow.clone(), v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+            if count > 0 {
+                list.cmd_ia_set_vertex_buffers(0, &views[..count]);
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -3333,8 +3296,7 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            list.cmd_ia_set_index_buffer(&view);
             self.input_copies.push((true, shadow.clone(), v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -3440,7 +3402,6 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
-        let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
@@ -3460,21 +3421,13 @@ impl State {
                     }
                 }
             }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+            list.cmd_set_descriptor_heaps(&heaps[..n]);
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
-                }
-            }
+            list.cmd_set_root_signature(compute, &p.root);
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
         }
@@ -3482,8 +3435,7 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             let pso_raw = p.pso.as_raw() as usize;
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            list.cmd_set_pipeline_state(&p.pso);
             self.host_pipeline = pso_raw;
             let lid = list.id();
             if self.pipelines_noted.0 != lid {
@@ -4470,21 +4422,16 @@ impl State {
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
-                // SAFETY: an open list with everything set; the parameter
-                // and dword are the pipeline's.
-                unsafe {
-                    let mut base = 0;
-                    while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
-                    }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                let mut base = 0;
+                while base < x {
+                    list.cmd_set_root_const(true, param, base, dword);
+                    list.cmd_dispatch((x - base).min(crate::indirect::PART), y, z);
+                    base += crate::indirect::PART;
                 }
+                list.cmd_set_root_const(true, param, 0, dword);
                 self.sent.forget(true, param);
             }
-            // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => list.cmd_dispatch(x, y, z),
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -4557,7 +4504,7 @@ impl State {
         let before = if on == std::ptr::from_ref(list) as usize && of == target {
             slot
         } else {
-            crate::capture::probe_cells(&list.list, texture)?
+            crate::capture::probe_cells(list.direct_list(), texture)?
         };
         Some((crate::capture::last_op(), target, before))
     }
@@ -4569,7 +4516,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
-        let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
+        let Some(after) = crate::capture::probe_cells(list.direct_list(), texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
     }
@@ -5300,8 +5247,7 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
-            // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            list.cmd_dispatch_mesh(x, 1, 1);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -6880,11 +6826,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            list.cmd_draw_instanced(count, instances, from, first_instance);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -7120,8 +7062,7 @@ impl State {
                 SizeInBytes: (rects * 6 * stride as u64) as u32,
                 StrideInBytes: v.stride,
             };
-            // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            list.cmd_ia_set_vertex_buffers(slot, &[view]);
         }
         true
     }
@@ -7170,11 +7111,7 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            list.cmd_draw_indexed_instanced(indices, instances, first, base, first_instance);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7388,32 +7325,28 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
-        // SAFETY: an open list with everything set; the scratch buffer and
-        // host copies are kept alive by the list, and the signature is cached.
         list.mark_gpu_op();
-        unsafe {
-            if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
-                }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
-            } else {
-                if list.open_uav_overlaps(arguments, len) {
-                    crate::barriers::wait(list, crate::barriers::Wait::IndirectAfterUav);
-                }
-                list.list.ExecuteIndirect(
-                    &signature,
-                    max,
-                    &bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+        if let Some(((param, dword), signature)) = &parts {
+            for part in 0..crate::indirect::SPLIT {
+                list.cmd_set_root_const(true, *param, part * crate::indirect::PART, *dword);
+                let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                list.cmd_execute_indirect(signature, 1, &bounded, at, None, 0);
             }
-        };
+            list.cmd_set_root_const(true, *param, 0, *dword);
+            self.sent.forget(true, *param);
+        } else {
+            if list.open_uav_overlaps(arguments, len) {
+                crate::barriers::wait(list, crate::barriers::Wait::IndirectAfterUav);
+            }
+            list.cmd_execute_indirect(
+                &signature,
+                max,
+                &bounded,
+                at,
+                counter.as_ref().map(|(s, _)| &s.buffer),
+                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+            );
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -8180,27 +8113,23 @@ impl CastUse {
     }
 }
 
-/// Fixed-function state, straight onto the host list.
+/// Fixed-function state, onto the host list (or its deferred command stream).
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    list.cmd_rs_set_viewports(viewports);
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    list.cmd_rs_set_scissor_rects(rects);
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    list.cmd_om_set_blend_factor(factor);
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    list.cmd_om_set_stencil_ref(reference);
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
@@ -8209,8 +8138,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds()) {
-        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
-        unsafe { list.list7.OMSetDepthBounds(min, max) };
+        list.cmd_om_set_depth_bounds(min, max);
     }
 }
 

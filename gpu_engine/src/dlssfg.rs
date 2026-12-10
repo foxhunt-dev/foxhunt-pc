@@ -654,18 +654,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
     list.mark_gpu_op();
-    unsafe {
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ]);
-    }
+    list.cmd_resource_barriers(&[
+        transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+        transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+    ]);
+    list.cmd_copy_resource(&copies.depth, depth);
+    list.cmd_copy_resource(&copies.vectors, vectors);
+    list.cmd_resource_barriers(&[
+        transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+        transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+    ]);
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
