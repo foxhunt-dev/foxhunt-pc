@@ -3,7 +3,7 @@
 > **Unified Native PC Runtime (`game_pc_native.exe` + `yellowstone_pc.dll`)**
 > *Cleanroom static PE rewrite & vendored D3D12/DXR/Audio/HID PC engine for retail build `1.0.2.1` (strictly read-only game directory)*
 >
-> **Last Updated:** `2026-12-09` · **Target Focus:** Maximum **RAW Native FPS** (Frame Generation **OFF** by default), flat frametimes, and lean VRAM/RAM
+> **Last Updated:** `2026-12-10` · **Target Focus:** Maximum **RAW Native FPS** (Frame Generation **OFF** by default), flat frametimes, and lean VRAM/RAM
 > **Reference Rig:** AMD Ryzen 9 9950X3D (16c/32t · 96 MB 3D V-Cache CCD0) · NVIDIA RTX 5090 (32 GB, ReBAR `GPU_UPLOAD` active) · 64 GB DDR5 · Windows 11 · D3D12 Agility SDK `1.620.2` (`ID3D12Device15` + `D3D12_OPTIONS22`)
 
 ---
@@ -65,6 +65,23 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 ---
 
 ## Devlog History
+
+### Entry 28 — `2026-12-10` · Wave 16 + 17B: CPU Hotspot Fast Paths & Async Pipelined Present (`74.09 FPS` Avg / `74.6` Peak DLSS 4 Quality, `62.3 FPS` 1% Low, `57.9 FPS` DLAA 1% Low)
+- **Live Thread-CPU & RIP Hotspot Profiling (`1080p` Series X Ultra, `FOXHUNT_CARD_TIMES=0`, `FOXHUNT_DLSS_FG=0`):**
+  - Zero-suspension `GetThreadTimes` + 728 RIP sweeps across 40 hot threads (`10.13` total cores; no thread >48% CPU) mapped the exact hottest 4 KiB pages in `yellowstone_pc.dll`: all 8 RAGE render workers spent `24–26%` CPU in `draw.rs::readable`/`table_constants`, `draw.rs::list_entry_with`/`bind`, and `draw.rs::stand`/`tablefill::entries`, while 5 RAGE workers spent `6–7%` CPU in `slotfree::defer`, `heapfeed::written`, and descriptor teardown.
+  - **Proved CPU ceiling (`0.50x` vs `0.67x`):** `0.50x` DLSS Performance (`960x544`) and `0.67x` DLSS Quality (`1280x720`) produced identical frametimes (`13.6 ms` p50, `0.0 ms` GPU wait), proving `1080p` DLSS Quality at untouched Series X Ultra (`~6,100 draws/frame`) is 100% CPU-bound on RTX 5090 (`~8.6 ms` RAGE simulation/visibility/culling in `game_pc_native.exe` + `~4.9 ms` `yellowstone_pc.dll` recording/submit).
+  - **Proved Deferred-Merge + Parallel Replay CPU win (`1080p` DLSS 4 Quality):** `FOXHUNT_DEFERRED_MERGE=0` (`206.3` host lists/frame) averaged **`65.82 FPS`** (`15.07 ms` p50, `17.61 ms` p99 / `56.8 FPS` 1% low, `21.30 ms` max) vs Wave 16+17B **`74.09 FPS`** (**`+8.27 FPS` / `+12.6%`**, `-1.66 ms` p50, `-1.55 ms` p99).
+- **Implemented Wave 16 CPU Recording/Contention Fast Paths & Wave 17B Async Pipelined Present (`gpu_engine/src/{draw,slotfree,heapfeed,texevents,host,queue,cmdstream,perf_flags}.rs`):**
+  - **`draw.rs`:** thread-local `local_constants_in_place` counter (flushed once per list instead of cross-CCD atomic bouncing per CBV); direct `fed_held_list` + `host.heap_view()` in `table_constants()` (eliminates global `FED` `Arc<Shadow>` clone/drop); compacted `Built::records` from `Vec<Option<[u64; 4]>>` (40 B) to `Vec<[u64; 4]>` (32 B) with an in-place `same_layout` fast path in `State::stand()` (skips `tablefill::entries()` + `Vec` swap/copy on `~80%` of transient tables); TLS `CAST_USE_DIRTY` guard in `State::bind()` (skips `CastUse::clear` on `~98%` of draws).
+  - **`slotfree.rs`:** worker threads only push `(slot, frame)` in `slotfree::defer()` (unless `> LIMIT`), letting `Host::submit`'s `slotfree::send()` batch-drain ready slots 9x/frame off worker threads; gated `FRAME[DEFERRED]`/`MOST` behind `diagnostics`.
+  - **`heapfeed.rs`:** gated `count()` behind `tracing::enabled!(DEBUG)` (eliminating `18,430` cross-CCD `LOCK XADD`s/frame); inlined tiny non-model copies (`<= 512 B`, >80% of `9,215` calls/frame) directly under `FEED` to avoid `EPOCH_IN_FLIGHT` `AcqRel`/`Release` atomic bouncing.
+  - **`texevents.rs`:** lock-free 8 KiB 65,536-bit monotonic Bloom bitset (`SEEN_HANDLES: [AtomicU64; 1024]`) so `slot_freed()` returns in ~1 ns without locking `REGISTRY`/`FREED`/`HELD` on ~95% of transient view frees.
+  - **`host.rs` + `queue.rs`:** **Async Pipelined Present (`SubmitJob::Present`, `FOXHUNT_ASYNC_PRESENT=1` default ON)** with `ON_SUBMIT_WORKER` deadlock guard in `drain_submit_queue()`, `PRESENTER_READY` Frame-1 sync guard, 1-frame backpressure (`pending_presents < 1`), clean fallback when `diagnostics`/`slfg`/`dlssfg`/`capture` is active, and `if !own` isolation in `Host::submit` so `execute_own(copy)` inside Frame N's async Present never steals Frame N+1's uploads.
+  - **`cmdstream.rs` + `perf_flags.rs`:** expanded `ReplayPool` from `4 -> 6` workers (0% CPU when parked) and tuned default `FOXHUNT_REPLAY_CHUNK_OPS` `1600 -> 1200`.
+- **Real Unprofiled Vice City Benchmarks (`FOXHUNT_CARD_TIMES=0`, `FOXHUNT_DLSS_FG=0`, `1080p` Series X Ultra, `~6,080–6,110 draws/frame`, `13/13` Rust unit tests + `1/1` CTest, `0` errors, `0` dropped draws):**
+  - **DLSS 4 Quality (`0.67x`, Preset M, 20% NIS):** **`74.09 FPS`** avg (peak **`74.6 FPS`**, **`+1.85 FPS`** vs Wave 15 `72.24`, **`+8.27 FPS`** vs `DEFERRED_MERGE=0` `65.82`) · **`13.41 ms`** p50 (`-0.41 ms`) · **`15.20 ms`** p95 · **`16.06 ms`** p99 (**`62.3 FPS` 1% low**) · **`17.65 ms` avg / `18.40 ms` max** worst frame (**`-2.30 ms`** tighter than Wave 15's `20.70 ms`) · **`0.03 ms`** GPU wait (down from `0.46 ms`).
+  - **Native DLAA (`1.0x`, GPU-bound on RTX 5090):** **`61.46 FPS`** avg · **`16.26 ms`** p50 · **`16.93 ms`** p95 · **`17.28 ms`** p99 (**`57.9 FPS` 1% low — new best!**) · **`0.36 ms`** median delta / **`1.12 ms`** p95 delta (new best smoothness) · **`1.98 ms`** GPU wait (`-0.75 ms` less synchronous blocking).
+  - **Memory Hygiene:** Flat working set over settled runtime (`17.81 -> 17.71 GB` DLSS Q; `17.53 -> 17.44 GB` DLAA; zero memory growth).
 
 ### Entry 27 — `2026-12-09` · Wave 15: Parallel Multi-Threaded `CmdStream` Replay (`-79.6%` Host Lists, `-50%` Submit Prep, `57.6 FPS` 1% Low)
 - **Implemented 4-Worker Parallel Async `CmdStream` Replay (`gpu_engine/src/cmdstream.rs`, `host.rs`, `perf_flags.rs`):**

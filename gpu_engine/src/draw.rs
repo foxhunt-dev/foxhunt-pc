@@ -144,6 +144,7 @@ thread_local! {
             both: false,
         })
     };
+    static CAST_USE_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -554,10 +555,11 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-    /// Per-list batched draw and dispatch counters, flushed to global atomics
-    /// once per list clear/finish/drop instead of bouncing cache lines per draw.
+    /// Per-list batched draw, dispatch, and in-place constant counters, flushed
+    /// to global atomics once per list clear/finish/drop instead of bouncing cache lines per draw.
     local_drawn: u32,
     local_dispatched: u32,
+    local_constants_in_place: u32,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -1013,6 +1015,11 @@ impl State {
             DISPATCHED.fetch_add(u64::from(self.local_dispatched), Ordering::Relaxed);
             self.local_dispatched = 0;
         }
+        if self.local_constants_in_place != 0 {
+            crate::host::CONSTANTS_IN_PLACE
+                .fetch_add(u64::from(self.local_constants_in_place), Ordering::Relaxed);
+            self.local_constants_in_place = 0;
+        }
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -1160,7 +1167,13 @@ struct Built {
     /// word was found from (none past the heap's end).
     prior: bool,
     layout: u64,
-    records: Vec<Option<[u64; 4]>>,
+    /// Cached 8-byte header at `layout + 8` from the build so `from_before`
+    /// with the same transient layout skips `tablefill::entries` and entry copy.
+    layout_header: u64,
+    /// `in_heap` slot limit at the time `records` was captured: `records[i]` is
+    /// valid iff the entry's slot `k < in_heap`.
+    in_heap: u32,
+    records: Vec<[u64; 4]>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
@@ -1711,6 +1724,8 @@ fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
+    fed_held_list: &mut u64,
+    local_constants_in_place: &mut u32,
     address: u64,
     size: u32,
 ) -> Option<Constants> {
@@ -1721,28 +1736,44 @@ fn table_constants(
     // closed (announced before, and the list's submission goes behind their
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
-    if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
-        && shadow.fed()
-    {
+    if crate::heapfeed::holds(address, u64::from(size)) {
         if let Some(units) = host.heap_view(address, size) {
-            shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let list_id = list.id();
+                if *fed_held_list != list_id {
+                    if let Some(copy) = crate::heapfeed::copy_holding(address, u64::from(size)) {
+                        copy.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                        *fed_held_list = list_id;
+                    }
+                }
+            }
             #[cfg(feature = "diagnostics")]
-            drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+            {
+                let _ = fed_held_list;
+                if let Some(copy) = crate::heapfeed::copy_holding(address, u64::from(size)) {
+                    copy.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                }
+                drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+            }
+            *local_constants_in_place = local_constants_in_place.saturating_add(1);
             return Some(Constants::InHeap(units));
         }
-        // No heap view: on 256 bytes with the view's room, bound in the card
-        // buffer where it is, as a root view is; else filled from title
-        // memory below.
-        if shadow.room(address) >= u64::from(size).next_multiple_of(256)
-            && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
+        if let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+            && shadow.fed()
         {
-            shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            // No heap view: on 256 bytes with the view's room, bound in the card
+            // buffer where it is, as a root view is; else filled from title
+            // memory below.
+            if shadow.room(address) >= u64::from(size).next_multiple_of(256)
+                && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
+            {
+                shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                return Some(Constants::At(shadow.buffer.clone(), offset));
+            }
+            #[cfg(feature = "diagnostics")]
+            drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
         }
-        #[cfg(feature = "diagnostics")]
-        drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
     }
     // Memory whose bytes are in a buffer on the card (what flights' shaders
     // write, or memory the GPU owns): read there. On 256 bytes with the
@@ -2447,6 +2478,7 @@ impl State {
             input_copies,
             local_drawn,
             local_dispatched,
+            local_constants_in_place,
         } = self;
         if *local_drawn != 0 {
             DRAWN.fetch_add(u64::from(*local_drawn), Ordering::Relaxed);
@@ -2455,6 +2487,11 @@ impl State {
         if *local_dispatched != 0 {
             DISPATCHED.fetch_add(u64::from(*local_dispatched), Ordering::Relaxed);
             *local_dispatched = 0;
+        }
+        if *local_constants_in_place != 0 {
+            crate::host::CONSTANTS_IN_PLACE
+                .fetch_add(u64::from(*local_constants_in_place), Ordering::Relaxed);
+            *local_constants_in_place = 0;
         }
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3402,7 +3439,9 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
-        CAST_USE.with_borrow_mut(CastUse::clear);
+        if CAST_USE_DIRTY.replace(false) {
+            CAST_USE.with_borrow_mut(CastUse::clear);
+        }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
@@ -5762,6 +5801,12 @@ impl State {
                 Described::Transient(layout) => layout,
                 _ => 0,
             };
+            let layout_header = if layout != 0 {
+                // SAFETY: a layout the title's fill names (`tablefill::entries`).
+                unsafe { ((layout + 8) as *const u64).read_unaligned() }
+            } else {
+                0
+            };
             let from_before = std::mem::take(&mut built.prior)
                 && layout != 0
                 && built.layout == layout
@@ -5770,25 +5815,32 @@ impl State {
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
+            let same_layout = from_before && layout_header != 0 && built.layout_header == layout_header;
+            let prev_in_heap = built.in_heap;
             built.made = false;
-            std::mem::swap(&mut built.entries, &mut built.before);
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
-            built.entries.clear();
             built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
             const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
-            if !from_before {
-                built.words.clear();
-                built.words.resize(count.max(1) as usize, host.title_null());
-                built.at.clear();
-                built.at.resize(built.words.len(), 0);
-                built.records.clear();
-                built.records.resize(built.entries.len(), None);
-            }
+            let (count, from_before) = if same_layout {
+                (built.count, true)
+            } else {
+                std::mem::swap(&mut built.entries, &mut built.before);
+                built.entries.clear();
+                let count = tablefill::entries(described, &mut built.entries)?;
+                let fb = from_before
+                    && count == built.count
+                    && built.entries.len() == built.before.len()
+                    && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                if !fb {
+                    built.words.clear();
+                    built.words.resize(count.max(1) as usize, host.title_null());
+                    built.at.clear();
+                    built.at.resize(built.words.len(), 0);
+                    built.records.clear();
+                    built.records.resize(built.entries.len(), [0u64; 4]);
+                }
+                (count, fb)
+            };
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
@@ -5805,7 +5857,14 @@ impl State {
             built.owing.resize(built.words.len().div_ceil(64), 0);
             built.owed = 0;
             for i in 0..built.entries.len() {
-                let e = built.entries[i];
+                let (e, prev_entry) = if same_layout {
+                    let old = built.entries[i];
+                    (old & SHAPE, old)
+                } else if from_before {
+                    (built.entries[i], built.before[i])
+                } else {
+                    (built.entries[i], 0)
+                };
                 let k = e & tablefill::INDEX;
                 let t = title(k);
                 let h = handle(k);
@@ -5821,7 +5880,10 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && raw_record.is_some() && built.records[i] == raw_record).then(|| built.before[i]);
+                let before = (from_before
+                    && k < prev_in_heap
+                    && raw_record == Some(built.records[i]))
+                    .then_some(prev_entry);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -5900,10 +5962,10 @@ impl State {
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
-                built.records[i] = slot_words.map(|w| {
+                if let Some(w) = slot_words {
                     // SAFETY: `[u32; 8]` and `[u64; 4]` are both 32-byte POD arrays.
-                    unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(w) }
-                });
+                    built.records[i] = unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(w) };
+                }
                 built.entries[i] = new_entry;
                 if new_entry & OWED != 0 {
                     built.owing[k as usize / 64] |= 1 << (k % 64);
@@ -5915,7 +5977,8 @@ impl State {
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
-            (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            (built.counts, built.count, built.layout, built.layout_header, built.in_heap, built.made) =
+                (now, count, layout, layout_header, in_heap, true);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -6004,7 +6067,7 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            let cached = built.records.get(i).copied().flatten();
+            let cached = (k < built.in_heap).then(|| built.records.get(i).copied()).flatten();
             if let Some(lasts) =
                 state.read_entry(list, title(k), built.words[k as usize], handle(k), cached, entry_kind(e))
             {
@@ -6518,7 +6581,15 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`foxhunt_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(
+                list,
+                host,
+                &mut self.memo,
+                &mut self.fed_held_list,
+                &mut self.local_constants_in_place,
+                address,
+                size,
+            ) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -7948,7 +8019,12 @@ fn readable(
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console
                 // reads the memory as it is.
-                let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
+                let written_here = side.cast
+                    && (cfg!(feature = "diagnostics") || CAST_USE_DIRTY.get())
+                    && {
+                        CAST_USE_DIRTY.set(true);
+                        CAST_USE.with_borrow_mut(|c| c.read(*resource))
+                    };
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
@@ -8003,7 +8079,10 @@ fn readable(
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
                     Some(twin) => list.holds_twin(twin),
-                    None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
+                    None => {
+                        CAST_USE_DIRTY.set(true);
+                        CAST_USE.with_borrow_mut(|c| c.wrote(*resource));
+                    }
                 }
             }
         }

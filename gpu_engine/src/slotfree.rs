@@ -131,6 +131,7 @@ static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 /// 0 until the detour is placed.
 static PUSH: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "diagnostics")]
 const DEFERRED: usize = 0;
 const PUSHED: usize = 1;
 const EARLY: usize = 2;
@@ -143,6 +144,7 @@ const WAITED_FRAMES: usize = 3;
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+#[cfg(feature = "diagnostics")]
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics: the slots in [`QUEUE`], by their record's address, for
@@ -176,25 +178,32 @@ pub fn defer(slot: u64) {
         // again; the push writes this word.
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
+    #[cfg(feature = "diagnostics")]
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
-    let (ready, early, waited_frames) = {
+    let overflow = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
         q.push(slot, frame);
-        MOST.fetch_max(q.entries.len() as u64, Relaxed);
-        let out = if push != 0 {
+        let len = q.entries.len();
+        #[cfg(feature = "diagnostics")]
+        MOST.fetch_max(len as u64, Relaxed);
+        HAS_WAITING.store(true, Release);
+        // Only drain synchronously on the title worker thread if the safety
+        // limit is exceeded; normal batched draining runs on `foxhunt-submit`
+        // via `slotfree::send()` (9x/frame).
+        if push != 0 && len > LIMIT {
             let (started, finished) = crate::host::submissions();
-            q.take_ready(frame, started, finished)
+            let out = q.take_ready(frame, started, finished);
+            HAS_WAITING.store(!q.entries.is_empty(), Release);
+            Some(out)
         } else {
-            (Vec::new(), 0, 0)
-        };
-        HAS_WAITING.store(!q.entries.is_empty(), Release);
-        out
+            None
+        }
     };
-    if push != 0 {
+    if let Some((ready, early, waited_frames)) = overflow {
         finish_send(push, ready, early, waited_frames);
     }
 }

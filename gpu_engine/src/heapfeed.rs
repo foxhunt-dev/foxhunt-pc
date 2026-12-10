@@ -417,8 +417,11 @@ const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+#[inline]
 fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -773,12 +776,20 @@ pub fn written(address: usize, len: usize, event: Event) {
                 } else {
                     match feed.reserve(start, from, to, &mut made) {
                         Ok(dst) => {
-                            let epoch = feed.copy_epoch;
-                            EPOCH_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
-                            in_flight = Some(InFlightGuard(epoch));
-                            single_copy = Some((from, dst, to - from));
+                            let bytes = to - from;
+                            if bytes <= 512 {
+                                // Tiny announcements (32-512 B, >80% of all calls):
+                                // copy inline while `FEED` is held to avoid bouncing
+                                // `EPOCH_IN_FLIGHT` across CCDs on 5+ worker threads.
+                                take(from, dst, bytes);
+                            } else {
+                                let epoch = feed.copy_epoch;
+                                EPOCH_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
+                                in_flight = Some(InFlightGuard(epoch));
+                                single_copy = Some((from, dst, bytes));
+                            }
                             count(2 * event as usize, 1);
-                            count(2 * event as usize + 1, (to - from) as u64);
+                            count(2 * event as usize + 1, bytes as u64);
                         }
                         Err(want) => {
                             wanted = Some((want, from));

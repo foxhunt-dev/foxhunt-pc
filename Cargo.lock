@@ -3525,6 +3525,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+ "yellowstone-mod-sdk",
 ]
 
 [[package]]
@@ -3546,6 +3547,24 @@ dependencies = [
  "walkdir",
  "wgpu",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "yellowstone-mod-sdk"
+version = "0.1.0"
+
+[[package]]
+name = "yellowstone-pc-settings"
+version = "1.0.0"
+dependencies = [
+ "yellowstone-mod-sdk",
+]
+
+[[package]]
+name = "yellowstone-teleport"
+version = "1.0.0"
+dependencies = [
+ "yellowstone-mod-sdk",
 ]
 
 [[package]]

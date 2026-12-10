@@ -6419,6 +6419,36 @@ fn async_submit_on() -> bool {
     })
 }
 
+/// Asynchronous pipelined presentation (`FOXHUNT_ASYNC_PRESENT`, default ON):
+/// enqueues steady-state `PresentX` copy + HUD + `IDXGISwapChain3::Present`
+/// onto `foxhunt-submit` behind the frame's final submission in strict FIFO
+/// order, with 1-frame backpressure (`pending_presents < 1`), removing the
+/// synchronous `drain_submit_queue()` + `Present()` stall from RAGE's render
+/// thread so Frame N+1 begins recording immediately.
+fn async_present_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if crate::heapfeed::check_on() {
+            return false;
+        }
+        std::env::var_os("FOXHUNT_ASYNC_PRESENT")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+    })
+}
+
+/// Set once the swap chain has been created and the intro has finished on the
+/// calling thread, enabling steady-state `SubmitJob::Present` pipelining.
+static PRESENTER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// True on the `foxhunt-submit` worker thread so nested `drain_submit_queue()`
+    /// calls inside `SubmitJob::Present` (e.g. `execute_own`, resize `settle_now`)
+    /// return immediately instead of self-deadlocking — every prior job in FIFO
+    /// order has already completed.
+    static ON_SUBMIT_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 enum SubmitJob {
     Run {
         lists: Vec<crate::list::Detached>,
@@ -6430,6 +6460,12 @@ enum SubmitJob {
         fence: usize,
         value: u64,
     },
+    Present {
+        shown: std::sync::Arc<crate::resource::HostTexture>,
+        over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+        frame: u64,
+        reflex: u64,
+    },
 }
 
 // SAFETY: `Detached` wraps `HostList` whose D3D12 COM objects are free-threaded
@@ -6440,12 +6476,14 @@ struct SubmitQueue {
     jobs: std::collections::VecDeque<SubmitJob>,
     working: bool,
     queued_lists: usize,
+    pending_presents: usize,
 }
 
 static SUBMIT_Q: Mutex<SubmitQueue> = Mutex::new(SubmitQueue {
     jobs: std::collections::VecDeque::new(),
     working: false,
     queued_lists: 0,
+    pending_presents: 0,
 });
 static SUBMIT_WAKE: std::sync::Condvar = std::sync::Condvar::new();
 static SUBMIT_EMPTY: std::sync::Condvar = std::sync::Condvar::new();
@@ -6455,7 +6493,7 @@ static SUBMIT_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// Waits until all jobs previously enqueued to `foxhunt-submit` have been
 /// submitted to D3D12 and recorded in `LINE`. Lock-free fast path when idle.
 pub(crate) fn drain_submit_queue() {
-    if SUBMIT_ACTIVE.load(Ordering::Acquire) == 0 {
+    if ON_SUBMIT_WORKER.get() || SUBMIT_ACTIVE.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut q = SUBMIT_Q.lock().unwrap_or_else(|e| e.into_inner());
@@ -6487,6 +6525,7 @@ impl Drop for PendingSubmitGuard {
 }
 
 fn submit_worker() {
+    ON_SUBMIT_WORKER.set(true);
     frame_thread();
     let Some(host) = host() else {
         return;
@@ -6498,7 +6537,7 @@ fn submit_worker() {
                 if let Some(mut job) = q.jobs.pop_front() {
                     let mut total_lists = match &job {
                         SubmitJob::Run { order, .. } => order.len(),
-                        SubmitJob::Signal { .. } => 0,
+                        SubmitJob::Signal { .. } | SubmitJob::Present { .. } => 0,
                     };
                     let mut merged = 1usize;
                     // Coalesce immediately queued back-to-back `SubmitJob::Run` jobs
@@ -6545,6 +6584,7 @@ fn submit_worker() {
                 q = SUBMIT_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let is_present = matches!(job, SubmitJob::Present { .. });
         match job {
             SubmitJob::Run { lists, order, queue, after } => {
                 host.execute_late_now(lists, order, queue, after, merged_jobs);
@@ -6558,11 +6598,18 @@ fn submit_worker() {
                 LINE_MOVED.notify_one();
                 RELAY_MOVED.notify_one();
             }
+            SubmitJob::Present { shown, over, frame, reflex } => {
+                let _ = host.present(&shown, &over, frame);
+                crate::reflex::present_end(reflex);
+            }
         }
         let mut q = SUBMIT_Q.lock().unwrap_or_else(|e| e.into_inner());
         q.working = false;
+        if is_present {
+            q.pending_presents = q.pending_presents.saturating_sub(1);
+        }
         SUBMIT_ACTIVE.fetch_sub(merged_jobs, Ordering::Release);
-        if q.jobs.is_empty() {
+        if is_present || q.jobs.is_empty() {
             SUBMIT_EMPTY.notify_all();
         }
     }
@@ -11417,11 +11464,13 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
-        // The title's freed view slots whose lists have finished go back to its pool.
-        crate::slotfree::send();
+        if !own {
+            // The slots that waited for a texture's host copy, before the
+            // lists that may read them run.
+            crate::descriptor::make_waiting();
+            // The title's freed view slots whose lists have finished go back to its pool.
+            crate::slotfree::send();
+        }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(guard) = pending_guard {
             guard.disarm();
@@ -11460,7 +11509,9 @@ impl Host {
         // they go out in the single `ExecuteCommandLists` with the title lists.
         let batch_pre = late && !own && queue == crate::queues::GRAPHICS;
         let mut pre_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
-        self.object_send(this_submission, batch_pre.then_some(&mut pre_lists));
+        if !own {
+            self.object_send(this_submission, batch_pre.then_some(&mut pre_lists));
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -11920,91 +11971,96 @@ impl Host {
             settled += settling.elapsed();
         }
         record_stage(4, &mut prep_mark);
-        // The pieces' uploads (`crate::pieces`): ahead of everything of
-        // this submission (merged into `small_and_heap_send` when copy batching is ON).
-        if !crate::perf_flags::opt_copy_batch() {
-            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-            self.pieces_send(this_submission);
-        }
-        // Textures of the title's events (`crate::texevents`): their copies
-        // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission, batch_pre.then_some(&mut pre_lists));
-        record_stage(5, &mut prep_mark);
-        // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
-        // one while a write lock on it was open, against the lock now; and
-        // the check's sweep, once a frame.
-        // An object a list used under an open write lock: the title wrote
-        // the bytes the list reads before it recorded the use, and the
-        // close that would send them up has not come or comes later. Its
-        // bytes as they are now go up ahead of this submission, as the
-        // console's GPU reads them when the list runs.
-        // Each object goes up once per submission however many of its lists used it.
-        thread_local! {
-            static SENT_OBJECTS_POOL: std::cell::RefCell<FastSet<usize>> =
-                std::cell::RefCell::new(FastSet::default());
-        }
-        SENT_OBJECTS_POOL.with(|cell| {
-            let mut sent_objects = cell.borrow_mut();
-            sent_objects.reuse();
-            for l in runs.iter() {
-                // Diagnostics: the list's uses of textures against the title's
-                // barriers, in the order of submission.
-                #[cfg(feature = "diagnostics")]
-                crate::barriers::submitted(l);
-                let used = l.take_open_uses();
-                for object in used.iter().filter(|o| o.in_class()) {
-                    if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
-                        continue;
+        let card = if !own {
+            // The pieces' uploads (`crate::pieces`): ahead of everything of
+            // this submission (merged into `small_and_heap_send` when copy batching is ON).
+            if !crate::perf_flags::opt_copy_batch() {
+                crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+                self.pieces_send(this_submission);
+            }
+            // Textures of the title's events (`crate::texevents`): their copies
+            // ahead of this submission's lists, then the slots the events wrote.
+            crate::submitzones::to(crate::submitzones::Place::TextureSend);
+            self.texture_send(this_submission, batch_pre.then_some(&mut pre_lists));
+            record_stage(5, &mut prep_mark);
+            // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
+            // one while a write lock on it was open, against the lock now; and
+            // the check's sweep, once a frame.
+            // An object a list used under an open write lock: the title wrote
+            // the bytes the list reads before it recorded the use, and the
+            // close that would send them up has not come or comes later. Its
+            // bytes as they are now go up ahead of this submission, as the
+            // console's GPU reads them when the list runs.
+            // Each object goes up once per submission however many of its lists used it.
+            thread_local! {
+                static SENT_OBJECTS_POOL: std::cell::RefCell<FastSet<usize>> =
+                    std::cell::RefCell::new(FastSet::default());
+            }
+            SENT_OBJECTS_POOL.with(|cell| {
+                let mut sent_objects = cell.borrow_mut();
+                sent_objects.reuse();
+                for l in runs.iter() {
+                    // Diagnostics: the list's uses of textures against the title's
+                    // barriers, in the order of submission.
+                    #[cfg(feature = "diagnostics")]
+                    crate::barriers::submitted(l);
+                    let used = l.take_open_uses();
+                    for object in used.iter().filter(|o| o.in_class()) {
+                        if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
+                            continue;
+                        }
+                        crate::bufobj::lock_event(object);
+                        if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                            crate::bufobj::sent_at_submission(object.len as u64);
+                        }
                     }
-                    crate::bufobj::lock_event(object);
-                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                        crate::bufobj::sent_at_submission(object.len as u64);
+                    #[cfg(feature = "diagnostics")]
+                    if !used.is_empty() {
+                        crate::bufobj::submitting(used);
                     }
                 }
-                #[cfg(feature = "diagnostics")]
-                if !used.is_empty() {
-                    crate::bufobj::submitting(used);
+            });
+            #[cfg(feature = "diagnostics")]
+            crate::bufobj::check::sweep();
+            // Taken buffers' and buffer objects' bytes
+            // (`crate::shadow::owned_sends`): up ahead of everything.
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if crate::perf_flags::opt_copy_batch() {
+                self.small_and_heap_send(this_submission, batch_pre.then_some(&mut pre_lists));
+            } else {
+                if crate::shadow::owned_sends_waiting() {
+                    self.small_send(this_submission, batch_pre.then_some(&mut pre_lists));
+                }
+                // The fed heap's copies (`crate::heapfeed`), whichever threads
+                // queued them: to the copy queue, and this submission's lists behind
+                // them where they are sent ([`Host::behind_copies`]).
+                if crate::heapfeed::queued() {
+                    crate::heapfeed::send(self, this_submission);
                 }
             }
-        });
-        #[cfg(feature = "diagnostics")]
-        crate::bufobj::check::sweep();
-        // Taken buffers' and buffer objects' bytes
-        // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission, batch_pre.then_some(&mut pre_lists));
+            // Signal `copy_fence` immediately after copy-queue uploads so the copy
+            // engine runs and signals in parallel with `sparse::send`, `card_before`,
+            // `Touch::of`, and queue ordering instead of forcing a cross-queue GPU wait.
+            self.signal_copies_if_needed();
+            // Tile mappings of reserved buffers (`crate::sparse`): the memory of
+            // what the lists of this submission and later ones use, on the
+            // graphics queue ahead of them.
+            let sp_mark = crate::cardzones::times().then(std::time::Instant::now);
+            crate::sparse::send(self);
+            if let Some(m) = sp_mark {
+                SMALL_DETAIL[6].fetch_add(m.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            record_stage(6, &mut prep_mark);
+            crate::submitzones::to(crate::submitzones::Place::CardBefore);
+            let card = self.card_before(runs, flown, batch_pre.then_some(&mut pre_lists));
+            if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+                lists.push(Some(check));
+            }
+            record_stage(7, &mut prep_mark);
+            card
         } else {
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission, batch_pre.then_some(&mut pre_lists));
-            }
-            // The fed heap's copies (`crate::heapfeed`), whichever threads
-            // queued them: to the copy queue, and this submission's lists behind
-            // them where they are sent ([`Host::behind_copies`]).
-            if crate::heapfeed::queued() {
-                crate::heapfeed::send(self, this_submission);
-            }
-        }
-        // Signal `copy_fence` immediately after copy-queue uploads so the copy
-        // engine runs and signals in parallel with `sparse::send`, `card_before`,
-        // `Touch::of`, and queue ordering instead of forcing a cross-queue GPU wait.
-        self.signal_copies_if_needed();
-        // Tile mappings of reserved buffers (`crate::sparse`): the memory of
-        // what the lists of this submission and later ones use, on the
-        // graphics queue ahead of them.
-        let sp_mark = crate::cardzones::times().then(std::time::Instant::now);
-        crate::sparse::send(self);
-        if let Some(m) = sp_mark {
-            SMALL_DETAIL[6].fetch_add(m.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
-        record_stage(6, &mut prep_mark);
-        crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown, batch_pre.then_some(&mut pre_lists));
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
-        }
-        record_stage(7, &mut prep_mark);
+            None
+        };
         let had_batched_pre = !pre_lists.is_empty();
         let pre_n = if had_batched_pre {
             // Prepend layer upload lists right into this submission's single
@@ -12062,8 +12118,10 @@ impl Host {
                 // this submission's fence. Because `signal_copies_if_needed()`
                 // already signalled `copy_fence` ahead of prep, completed copies
                 // hit `GetCompletedValue() >= value` with zero GPU queue wait.
-                crate::heapfeed::flush_rebar();
-                self.behind_copies(queue);
+                if !own {
+                    crate::heapfeed::flush_rebar();
+                    self.behind_copies(queue);
+                }
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
@@ -16627,6 +16685,50 @@ impl Host {
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
     /// a submission if they are not. `None` if nothing was shown; else, in
+    /// Enqueues steady-state presentation onto `foxhunt-submit` behind the
+    /// frame's final submission (FIFO) when async presentation is eligible,
+    /// returning immediately to RAGE so Frame N+1 starts recording without
+    /// waiting on `drain_submit_queue()` or `IDXGISwapChain3::Present()`.
+    pub(crate) fn present_or_enqueue(
+        &self,
+        shown: &std::sync::Arc<crate::resource::HostTexture>,
+        over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+        frame: u64,
+        reflex: u64,
+    ) -> Option<bool> {
+        let can_async = late()
+            && async_submit_on()
+            && async_present_on()
+            && PRESENTER_READY.load(Ordering::Acquire)
+            && !cfg!(feature = "diagnostics")
+            && !crate::slfg::live()
+            && crate::dlssfg::asked_count() == 0
+            && !crate::capture::wanted(frame)
+            && !crate::capture::listed(frame);
+        if !can_async {
+            let out = self.present(shown, &over, frame);
+            crate::reflex::present_end(reflex);
+            return out;
+        }
+        late_threads();
+        {
+            let mut q = SUBMIT_Q.lock().unwrap_or_else(|e| e.into_inner());
+            while q.pending_presents >= 1 {
+                q = SUBMIT_EMPTY.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+            q.pending_presents += 1;
+            SUBMIT_ACTIVE.fetch_add(1, Ordering::AcqRel);
+            q.jobs.push_back(SubmitJob::Present {
+                shown: shown.clone(),
+                over,
+                frame,
+                reflex,
+            });
+        }
+        SUBMIT_WAKE.notify_one();
+        Some(false)
+    }
+
     /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
@@ -16728,6 +16830,7 @@ impl Host {
         // Play the 12-second native FoxHunt pre-title intro once on the live swapchain
         // right before the title presents its very first frame (Rockstar logo).
         crate::foxhunt_intro::play_once(self, &p.swap_chain, width, height, format);
+        PRESENTER_READY.store(true, Ordering::Release);
 
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.

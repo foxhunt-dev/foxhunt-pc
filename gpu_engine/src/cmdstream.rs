@@ -1339,7 +1339,7 @@ impl ReplayState {
 /// `Host::submit` (`FOXHUNT_PARALLEL_REPLAY`). Workers stay parked at 0% CPU
 /// when idle and execute replayed command-list chunks concurrently with both
 /// each other and `Host::submit`'s buffer-upload / snapshot stages.
-pub(crate) const REPLAY_WORKERS: usize = 4;
+pub(crate) const REPLAY_WORKERS: usize = 6;
 
 struct ReplayPool {
     queue: std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>>,

@@ -120,7 +120,7 @@ pub fn opt_parallel_replay() -> bool {
     )
 }
 
-/// Target op count per parallel replay chunk (`FOXHUNT_REPLAY_CHUNK_OPS`, default `1600`).
+/// Target op count per parallel replay chunk (`FOXHUNT_REPLAY_CHUNK_OPS`, default `1200`).
 #[inline]
 pub fn replay_chunk_ops() -> usize {
     static CHUNK_OPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -129,7 +129,7 @@ pub fn replay_chunk_ops() -> usize {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(1600);
+            .unwrap_or(1200);
         tracing::info!(
             chunk_ops = val,
             "perf: parallel replay chunk target ops (FOXHUNT_REPLAY_CHUNK_OPS)"
