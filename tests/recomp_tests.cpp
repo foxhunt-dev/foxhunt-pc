@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <set>
 #include <string>
@@ -741,8 +743,15 @@ void test_pc_descriptors_swapchain_and_hooks() {
 void test_rage_pc_hooks_and_config() {
     using namespace yellowstone::pc;
 
-    // 1. Parse live yellowstone_pc.ini
-    const PcUserConfig ini_cfg = load_pc_config_ini(R"(D:\yellowstone\recomp\out\yellowstone_pc.ini)");
+    // 1. Parse a deterministic INI (independent of user's live out/yellowstone_pc.ini overrides)
+    const auto tmp_ini = std::filesystem::temp_directory_path() / "yellowstone_test_pc.ini";
+    {
+        std::ofstream f(tmp_ini, std::ios::binary | std::ios::trunc);
+        f << "width=2560\nheight=1440\nvsync=false\nborderless=true\nfps_cap=120\nvram_cap_mb=0\ntexture_drop=0\n";
+    }
+    const PcUserConfig ini_cfg = load_pc_config_ini(tmp_ini.string().c_str());
+    std::error_code ec;
+    std::filesystem::remove(tmp_ini, ec);
     CHECK(ini_cfg.output_width == 2560u);
     CHECK(ini_cfg.output_height == 1440u);
     CHECK(!ini_cfg.vsync);

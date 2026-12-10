@@ -1868,12 +1868,12 @@ GiPadState gi_sample_pad_locked(const std::vector<GiKeyState>& keys, uint64_t no
     }
 
     // 3) Opt-in automated menu progression (`YS_AUTO_START=1`) for headless/benchmark runs:
-    //    taps A briefly during the initial PLAYER (A) / landing window (8s..18s), then goes idle.
+    //    taps A briefly during the initial PLAYER (A) + landing screen window (8s..60s), then goes idle.
     static const bool auto_start = (GetEnvironmentVariableA("YS_AUTO_START", nullptr, 0) > 0);
     if (auto_start) {
         static const uint64_t t0 = GetTickCount64();
         const uint64_t elapsed = GetTickCount64() - t0;
-        if (elapsed >= 8000ULL && elapsed <= 18000ULL && ((elapsed - 8000ULL) % 2000ULL) < 160ULL) {
+        if (elapsed >= 8000ULL && elapsed <= 60000ULL && ((elapsed - 8000ULL) % 3000ULL) < 160ULL) {
             pad.buttons |= kGiBtnA;
         }
     }

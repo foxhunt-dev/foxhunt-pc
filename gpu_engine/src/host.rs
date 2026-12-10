@@ -15508,14 +15508,17 @@ impl Meter {
                 let sd: [f64; 7] = std::array::from_fn(|i| {
                     SMALL_DETAIL[i].swap(0, Ordering::Relaxed) as f64 / (pf * 1000.0)
                 });
+                let (views_len, views_free, shapes_len) = crate::descriptor::views_summary();
                 tracing::info!(
                     "preparing breakdown (ms/frame): ask_once={:.2} steps={:.2} preludes={:.2} flush={:.2} \
                      snapshots={:.2} tex_send={:.2} small_send={:.2} card_before={:.2} signal={:.2} | \
                      copy_scatter: {:.1} dispatches ({:.0} copies), {:.0} dma (heap={:.0} obj={:.0} taken={:.0} pieces={:.0}) | \
-                     small_detail: drain={:.2} runs={:.2} list={:.2} rec={:.2} exec={:.2} rb_ret={:.2} sparse={:.2}",
+                     small_detail: drain={:.2} runs={:.2} list={:.2} rec={:.2} exec={:.2} rb_ret={:.2} sparse={:.2} | \
+                     views: list={} free={} shapes={}",
                     s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8],
                     sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6],
                     sd[0], sd[1], sd[2], sd[3], sd[4], sd[5], sd[6],
+                    views_len, views_free, shapes_len,
                 );
             }
             crate::cardzones::report();

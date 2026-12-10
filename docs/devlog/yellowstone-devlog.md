@@ -66,6 +66,19 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 23 — `2026-12-09` · Fixed 450 MB/min System RAM Leak & Long-Session FPS Collapse (`VIEWS` / `SHAPE_PAGES` Descriptor Padding Canonicalization)
+- **Live Forensic Root Cause (captured from a 65-minute open-world session at `39.13 GiB` Private RAM / `22.4 FPS` / `8.7 ms` CPU prep):**
+  - `VirtualQueryEx` + `ReadProcessMemory` analysis of `yellowstone_pc.dll` (`VIEWS` static table) revealed **`SHAPE_PAGES` 100% exhausted (`4,194,304 / 4,194,304`)**, causing every subsequent placed buffer SRV/UAV (`~12,364/sec`) to spill into **`VIEWS.list`** (`37.4M` entries, `8.50 GiB` single `Vec<(View, u32)>`) and **`VIEWS.index`** (`37.4M` entries, `~14 GiB` `BTreeMap<View, u32>` across `13,700+` Windows Segment Heap blocks), while serializing recording threads on `VIEWS.lock()` and climbing CPU `preparing:` from `1.5 ms` to `8.7 ms`.
+  - Sampling live entries proved `99.95%` were `View::Placed` `D3D12_SRV_DIMENSION_BUFFER` views (`addr < 1 TiB`) carrying **uninitialized stack floats** in C struct padding word `desc[3]` (`88.1%` non-zero, alignment gap before `FirstElement: u64`), unused union word `desc[9]` (`89.6%` non-zero), and unused console tail words `desc[12..15]` (`36.0%` non-zero). `shape_of()` had previously normalized only `resource[1]` and `resource[13]`.
+- **Fix (`gpu_engine/src/descriptor.rs`, `gpu_engine/src/host.rs`):**
+  - Added `normalize_srv_words()` and `normalize_uav_words()` canonicalizing `desc[3]` padding and every unused union tail word across all 12 `D3D12_SRV_DIMENSION` and 9 `D3D12_UAV_DIMENSION` variants, plus `normalize_placed_desc()` zeroing unused `desc[12..15]`.
+  - Applied canonicalization at descriptor ingestion (`create_srv`, `create_uav`, `create_placed_srv`, `create_placed_uav`, `write_mip_view`) and inside `shape_of()`, shrinking `Shape` from `(bool, [u32; 14], [u32; 14])` to `(bool, [u32; 14], [u32; 10])` (faster `shape_hash` + 16 B smaller per shape).
+  - Added compile-time/unit layout verification (`shape_of_normalizes_view_padding_and_unused_union_words`) asserting exact `size_of` / `offset_of!` against `D3D12_SHADER_RESOURCE_VIEW_DESC`, `D3D12_UNORDERED_ACCESS_VIEW_DESC`, and all 18 union structs, plus once-only capacity warning and `views: list=... free=... shapes=...` telemetry in `FOXHUNT_CARD_TIMES=1`.
+- **Verified Live Vice City Soak (`1080p` Native DLAA Ultra, `6,466 draws/frame`):**
+  - `VIEWS.list`: **rock-flat at `8,350`** (`0` new entries over 45s at 6.4k draws/frame, down from `+12,364/sec`).
+  - `SHAPE_PAGES`: **`18,766 / 4,194,304` (`0.45%` of capacity)**, down from `4,194,304 (100% full)`.
+  - System RAM: **flat at `17.41 GiB` Working Set / `20.86 GiB` Private (`0.00 GiB` growth)** and flat `2.6–2.9 ms` profiled CPU prep (`0` dropped draws, `0` GPU errors).
+
 ### Entry 22 — `2026-12-09` · Native GTA VI Pause Menu -> Settings Integration + Yellowstone Modding Platform (`.dll`/`.asi` Mod Loader + 2 First-Party Shipping Mods)
 - **Hooked GTA VI's Real Built-In Pause Menu -> Settings (`gpu_bridge/src/native_pause_menu.rs`, zero `.rpf` edits):**
   - Installed the 3 prologue-verified build `1.0.2.1` hooks (`CText::FindEntry` `0x0375_80d0`, `CSettingsMenu::AddSettingsCategory` `0x023a_5790`, `FinalizeSections` `0x0239_e0a0`) backed by a dynamic, thread-safe, mod-extensible registry (`YellowstoneRowItem` `0x80`-byte `SpecialRowItem` ABI + `0xD8`-byte `PropertyPath` cloning, verified with compile-time layout assertions).

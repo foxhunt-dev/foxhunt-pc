@@ -577,9 +577,70 @@ const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
 /// A view of placed memory without its address: whether it is unordered
-/// access, the resource description, and the view's words but the two that
-/// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+/// access, the canonicalized resource description, and the canonicalized
+/// 10-word PC view description (`desc[..10]`). Trailing console words
+/// (`desc[12..16]`) are unused by the host and never enter the shape key.
+type Shape = (bool, [u32; 14], [u32; 10]);
+
+/// Zeros C struct alignment padding and unused union tail words in a
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC` (40 bytes / 10 `u32`s) so uninitialized
+/// stack bytes from the title never inflate `SHAPE_PAGES` or `VIEWS`.
+#[inline]
+pub(crate) fn normalize_srv_words(mut w: [u32; 10]) -> [u32; 10] {
+    // Word 3 is always 4-byte alignment padding between `Shader4ComponentMapping`
+    // (offset 8) and the 8-byte-aligned union (offset 16).
+    w[3] = 0;
+    match w[1] {
+        0 => w[4..10].fill(0),       // UNKNOWN
+        1 => w[9] = 0,               // BUFFER (5 words: w[4..9])
+        2 => w[7..10].fill(0),       // TEXTURE1D (3 words: w[4..7])
+        3 => w[9] = 0,               // TEXTURE1DARRAY (5 words: w[4..9])
+        4 => w[8..10].fill(0),       // TEXTURE2D (4 words: w[4..8])
+        5 => {}                      // TEXTURE2DARRAY (all 6 words: w[4..10])
+        6 => w[4..10].fill(0),       // TEXTURE2DMS (unused field only)
+        7 => w[6..10].fill(0),       // TEXTURE2DMSARRAY (2 words: w[4..6])
+        8 => w[7..10].fill(0),       // TEXTURE3D (3 words: w[4..7])
+        9 => w[7..10].fill(0),       // TEXTURECUBE (3 words: w[4..7])
+        10 => w[9] = 0,              // TEXTURECUBEARRAY (5 words: w[4..9])
+        11 => w[6..10].fill(0),      // RAYTRACING_ACCELERATION_STRUCTURE (2 words: w[4..6])
+        _ => {}
+    }
+    w
+}
+
+/// Zeros unused union tail words and trailing struct padding in a
+/// `D3D12_UNORDERED_ACCESS_VIEW_DESC` (40 bytes / 10 `u32`s).
+#[inline]
+pub(crate) fn normalize_uav_words(mut w: [u32; 10]) -> [u32; 10] {
+    // `Format` (offset 0) + `ViewDimension` (offset 4) = 8 bytes; union begins at w[2].
+    match w[1] {
+        0 => w[2..10].fill(0),       // UNKNOWN
+        1 => w[9] = 0,               // BUFFER (7 words: w[2..9], trailing 4-byte pad at w[9])
+        2 => w[3..10].fill(0),       // TEXTURE1D (1 word: w[2])
+        3 => w[5..10].fill(0),       // TEXTURE1DARRAY (3 words: w[2..5])
+        4 => w[4..10].fill(0),       // TEXTURE2D (2 words: w[2..4])
+        5 => w[6..10].fill(0),       // TEXTURE2DARRAY (4 words: w[2..6])
+        6 => w[2..10].fill(0),       // TEXTURE2DMS (unused field only)
+        7 => w[4..10].fill(0),       // TEXTURE2DMSARRAY (2 words: w[2..4])
+        8 => w[5..10].fill(0),       // TEXTURE3D (3 words: w[2..5])
+        _ => {}
+    }
+    w
+}
+
+/// Canonicalizes a 16-word placed SRV/UAV description: zeros padding/unused
+/// union words in `desc[..10]`, keeps the 64-bit address/handle in `desc[10..12]`,
+/// and zeros unused trailing console words `desc[12..16]`.
+#[inline]
+fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
+    let head: [u32; 10] = desc[..10].try_into().unwrap_or([0; 10]);
+    let clean = if unordered { normalize_uav_words(head) } else { normalize_srv_words(head) };
+    let mut out = [0u32; 16];
+    out[..10].copy_from_slice(&clean);
+    out[10] = desc[10];
+    out[11] = desc[11];
+    out
+}
 
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
@@ -614,13 +675,19 @@ fn shape_hash(shape: &Shape) -> u64 {
     let mut h0 = u64::from(shape.0).wrapping_add(K1);
     let mut h1 = K2;
     let mut i = 0;
-    while i < 14 {
+    while i < 10 {
         let a = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
         let b = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
         h0 = (h0 ^ a).wrapping_mul(K1);
         h1 = (h1 ^ b).wrapping_mul(K2);
         h0 ^= h0 >> 29;
         h1 ^= h1 >> 31;
+        i += 2;
+    }
+    while i < 14 {
+        let a = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
+        h0 = (h0 ^ a).wrapping_mul(K1);
+        h0 ^= h0 >> 29;
         i += 2;
     }
     let mut h = (h0 ^ h1.rotate_left(27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -753,13 +820,15 @@ fn constant_of(i: u32, generation: u32) -> View {
 
 /// A placed view's shape and its address.
 ///
-/// Normalizes the 14-word resource description via `resource::placed_desc_key`
-/// (zeroing C struct padding words 1 and 13) so uninitialized stack bytes from
-/// the title do not create duplicate `SHAPE_PAGES` entries for identical views.
+/// Normalizes both the 14-word resource description (`resource::placed_desc_key`,
+/// zeroing C struct padding words 1 and 13) and the 10-word SRV/UAV description
+/// (`normalize_srv_words` / `normalize_uav_words`, zeroing `desc[3]` padding,
+/// unused union tail words such as `desc[9]` for buffer views, and unused
+/// trailing console words `desc[12..16]`) so uninitialized stack bytes from the
+/// title cannot exhaust `SHAPE_PAGES` or spill into `VIEWS.list`/`VIEWS.index`.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
-    rest[10..].copy_from_slice(&desc[12..]);
+    let head: [u32; 10] = desc[..10].try_into().unwrap_or([0; 10]);
+    let rest = if unordered { normalize_uav_words(head) } else { normalize_srv_words(head) };
     (
         (unordered, crate::resource::placed_desc_key(resource), rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
@@ -780,9 +849,8 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
-    desc[..10].copy_from_slice(&rest[..10]);
+    desc[..10].copy_from_slice(&rest);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    desc[12..].copy_from_slice(&rest[10..]);
     Some(View::Placed(unordered, resource, desc))
 }
 
@@ -804,6 +872,14 @@ impl Views {
             Err(place) => place,
         };
         if self.shapes >= SHAPES {
+            static FULL_WARNED: std::sync::Once = std::sync::Once::new();
+            FULL_WARNED.call_once(|| {
+                tracing::warn!(
+                    shapes = self.shapes,
+                    max = SHAPES,
+                    "placed view shapes table reached capacity; new shapes will fall back to VIEWS"
+                );
+            });
             return None;
         }
         let at = self.shapes;
@@ -873,6 +949,13 @@ fn words_for_ref(view: &View) -> [u32; 2] {
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry_ref(view)
+}
+
+/// Lightweight live summary `(views_list_len, views_free_len, placed_shapes)`
+/// for telemetry and leak regression checks in release builds.
+pub(crate) fn views_summary() -> (usize, usize, usize) {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    (views.list.len(), views.free.len(), views.shapes)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1498,7 +1581,7 @@ pub(crate) extern "system" fn create_srv(
     handle: u64,
 ) {
     let _zone = foxhunt_tracy::zone_fine!("views: the title creates a view");
-    record(handle, View::Shader(resource as usize, words(desc)));
+    record(handle, View::Shader(resource as usize, words(desc).map(normalize_srv_words)));
 }
 
 /// Device method.
@@ -1510,7 +1593,7 @@ pub(crate) extern "system" fn create_uav(
     handle: u64,
 ) {
     let _zone = foxhunt_tracy::zone_fine!("views: the title creates a view");
-    let view = View::Unordered(resource as usize, counter as usize, words(desc));
+    let view = View::Unordered(resource as usize, counter as usize, words(desc).map(normalize_uav_words));
     record(handle, view);
 }
 
@@ -1525,6 +1608,8 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = foxhunt_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let resource = crate::resource::placed_desc_key(&resource);
+        let desc = normalize_placed_desc(false, &desc);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
@@ -1549,6 +1634,14 @@ pub(crate) extern "system" fn create_placed_srv(
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
 /// the title slot `handle`, as a texture event's ([`event_record`]).
 pub(crate) fn write_mip_view(handle: u64, view: View) {
+    let view = match view {
+        View::Placed(unordered, resource, desc) => View::Placed(
+            unordered,
+            crate::resource::placed_desc_key(&resource),
+            normalize_placed_desc(unordered, &desc),
+        ),
+        other => other,
+    };
     event_record(handle, view);
 }
 
@@ -1612,6 +1705,8 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = foxhunt_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let resource = crate::resource::placed_desc_key(&resource);
+        let desc = normalize_placed_desc(true, &desc);
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1848,6 +1943,92 @@ mod shape_tests {
         assert_eq!(s1, s2, "padding words 1 and 13 must not produce distinct SHAPE_PAGES entries");
         assert_eq!(s1.1[1], 0);
         assert_eq!(s1.1[13], 0);
+    }
+
+    #[test]
+    fn shape_of_normalizes_view_padding_and_unused_union_words() {
+        use std::mem::{offset_of, size_of};
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        // Verify exact D3D12 struct/union layouts our normalizers depend on.
+        assert_eq!(size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>(), 40);
+        assert_eq!(offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), 16);
+        assert_eq!(size_of::<D3D12_BUFFER_SRV>(), 24);
+        assert_eq!(offset_of!(D3D12_BUFFER_SRV, Flags) + size_of::<D3D12_BUFFER_SRV_FLAGS>(), 20);
+        assert_eq!(size_of::<D3D12_TEX1D_SRV>(), 12);
+        assert_eq!(size_of::<D3D12_TEX1D_ARRAY_SRV>(), 20);
+        assert_eq!(size_of::<D3D12_TEX2D_SRV>(), 16);
+        assert_eq!(size_of::<D3D12_TEX2D_ARRAY_SRV>(), 24);
+        assert_eq!(size_of::<D3D12_TEX2DMS_ARRAY_SRV>(), 8);
+        assert_eq!(size_of::<D3D12_TEX3D_SRV>(), 12);
+        assert_eq!(size_of::<D3D12_TEXCUBE_SRV>(), 12);
+        assert_eq!(size_of::<D3D12_TEXCUBE_ARRAY_SRV>(), 20);
+        assert_eq!(size_of::<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV>(), 8);
+
+        assert_eq!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>(), 40);
+        assert_eq!(offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous), 8);
+        assert_eq!(size_of::<D3D12_BUFFER_UAV>(), 32);
+        assert_eq!(offset_of!(D3D12_BUFFER_UAV, Flags) + size_of::<D3D12_BUFFER_UAV_FLAGS>(), 28);
+        assert_eq!(size_of::<D3D12_TEX1D_UAV>(), 4);
+        assert_eq!(size_of::<D3D12_TEX1D_ARRAY_UAV>(), 12);
+        assert_eq!(size_of::<D3D12_TEX2D_UAV>(), 8);
+        assert_eq!(size_of::<D3D12_TEX2D_ARRAY_UAV>(), 16);
+        assert_eq!(size_of::<D3D12_TEX2DMS_ARRAY_UAV>(), 8);
+        assert_eq!(size_of::<D3D12_TEX3D_UAV>(), 12);
+
+        // Placed buffer SRV with uninitialized stack floats in desc[3], desc[9], desc[12..16].
+        let mut r = [0u32; 14];
+        r[0] = 1; // BUFFER
+        r[4] = 4000;
+        r[6] = 1;
+        let mut v1 = [0u32; 16];
+        v1[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+        v1[2] = 0x1688;
+        v1[3] = 0xBEEE_FBFA; // padding before u64 FirstElement
+        v1[6] = 500;         // NumElements
+        v1[7] = 8;           // StructureByteStride
+        v1[9] = 0xBEA9_B9B9; // unused 6th union word
+        v1[10] = 0x3DDE_3208;
+        v1[12] = 0x0000_0016;
+        v1[15] = 0x0000_01C8;
+
+        let mut v2 = v1;
+        v2[3] = 0xBC22_F7D8;
+        v2[9] = 0x0000_7FF7;
+        v2[12] = 0;
+        v2[15] = 0;
+
+        let (s1, a1) = shape_of(false, &r, &v1);
+        let (s2, a2) = shape_of(false, &r, &v2);
+        assert_eq!(a1, 0x3DDE_3208);
+        assert_eq!(a1, a2);
+        assert_eq!(s1, s2, "SRV buffer padding/tail words must canonicalize to the same shape");
+        assert_eq!(s1.2[3], 0);
+        assert_eq!(s1.2[9], 0);
+
+        // Placed buffer UAV preserves w[2..9] (including FirstElement at w[2..4]) and zeros w[9] + w[12..16].
+        let mut u1 = [0u32; 16];
+        u1[1] = 1; // D3D12_UAV_DIMENSION_BUFFER
+        u1[2] = 16; // FirstElement lo
+        u1[3] = 0;  // FirstElement hi
+        u1[4] = 128; // NumElements
+        u1[5] = 16;  // StructureByteStride
+        u1[6] = 0;   // CounterOffsetInBytes lo
+        u1[7] = 0;   // CounterOffsetInBytes hi
+        u1[8] = 1;   // Flags (RAW)
+        u1[9] = 0xDEAD_BEEF; // trailing padding
+        u1[10] = 0x1234_0000;
+        u1[13] = 0xCAFE_BABE;
+        let mut u2 = u1;
+        u2[9] = 0x1111_2222;
+        u2[13] = 0;
+        let (su1, ua1) = shape_of(true, &r, &u1);
+        let (su2, ua2) = shape_of(true, &r, &u2);
+        assert_eq!(ua1, ua2);
+        assert_eq!(su1, su2);
+        assert_eq!(su1.2[2], 16);
+        assert_eq!(su1.2[8], 1);
+        assert_eq!(su1.2[9], 0);
     }
 
     #[test]
