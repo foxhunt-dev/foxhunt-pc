@@ -378,7 +378,61 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
+                        // Coalesce immediately following ready `Held::Run` parts on this queue
+                        // (across already-reached `Wait` and already-met `Value` items) into a
+                        // single host submission so we avoid redundant `ExecuteCommandLists`,
+                        // `copy_scatter` dispatches, and `behind_copies` GPU queue stalls.
+                        if crate::host::late() {
+                            loop {
+                                // Peek past any contiguous already-met waits to see if another
+                                // `Held::Run` is immediately ready to merge.
+                                let mut peek = 0usize;
+                                let mut can_merge = false;
+                                while let Some(item) = held.get(peek) {
+                                    match item {
+                                        &Held::Wait(fence, value)
+                                            if all || crate::fence::value(fence as This) >= value =>
+                                        {
+                                            peek += 1;
+                                        }
+                                        Held::Value(wait) if all || value_met(wait).is_some() => {
+                                            peek += 1;
+                                        }
+                                        Held::Run(..) => {
+                                            can_merge = true;
+                                            break;
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                if !can_merge {
+                                    break;
+                                }
+                                for _ in 0..peek {
+                                    match held.remove(0) {
+                                        Held::Wait(..) => {}
+                                        Held::Value(wait) => {
+                                            if let Some(met_after) = value_met(&wait) {
+                                                for (a, m) in after.iter_mut().zip(met_after) {
+                                                    *a = (*a).max(m);
+                                                }
+                                            }
+                                        }
+                                        _ => unreachable!(),
+                                    }
+                                }
+                                if let Held::Run(next_lists, next_order, next_after) = held.remove(0) {
+                                    let base = lists.len();
+                                    lists.extend(next_lists);
+                                    order.extend(next_order.into_iter().map(|i| i + base));
+                                    for (a, n) in after.iter_mut().zip(next_after) {
+                                        *a = (*a).max(n);
+                                    }
+                                    crate::host::sub_stat_merged_queue();
+                                }
+                            }
+                        }
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]

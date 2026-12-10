@@ -66,6 +66,17 @@ Yellowstone performs **zero CPU emulation**. The rewritten binary (`game_pc_nati
 
 ## Devlog History
 
+### Entry 25 — `2026-12-09` · Wave 13: Submission Coalescing, Pre-List Batching, Queue-Aware `end_at_write` & Exact `205`-List Telemetry
+- **Implemented 4 Submission-Level Bubble Reductions (`gpu_engine/src/list.rs`, `queue.rs`, `host.rs`):**
+  - **Queue-aware `WAITED` bitmask (`list.rs`):** tracks `GRAPHICS` vs `COMPUTE` waiter bits per 8-byte word so `write_value` only splits `HostList` / `send_groups` when the *other* host queue waits on that slot — eliding **`56.0` redundant same-queue `end_at_write` splits/frame** (`end_splits = 0.0`), verified by `waited_by_other_queue_tracks_graphics_vs_compute_bits`.
+  - **Consecutive ready `Held::Run` coalescing (`queue.rs::drain_held`):** merges immediately ready cut parts across met `Wait`/`Value` items into one `execute_late` (`merged_q = 1.0/frame`), reducing `copy_scatter` dispatches (`11.8 -> 10.7`) and copy-queue GPU waits (`0.132 -> 0.077 ms/frame`, `-42%`).
+  - **Back-to-back `SubmitJob::Run` coalescing (`host.rs::submit_worker`):** merges contiguous same-queue async submit jobs without crossing `Signal` boundaries, preserving exact `PENDING_SUBMITS` / `SUBMIT_ACTIVE` accounting.
+  - **Pre-submission layer list batching (`host.rs`):** batches `object_send`, `texture_send`, `mips_send`, and readback `small_and_heap_send` lists (`pre_batched = 4.3/frame`) into `Host::submit`'s single `ExecuteCommandLists` call on `GRAPHICS` (flushing early only if `card_before` submits).
+- **Real Unprofiled Vice City Benchmark (`FOXHUNT_CARD_TIMES=0`, `1080p` Native DLAA Ultra, Frame Gen OFF, `~6,085 draws/frame`):**
+  - **Baseline (`4591a64`):** `60.7 FPS` avg · `16.5 ms` median · `17.2 ms` 95th · `17.5 ms` 99th (`57.1 FPS` 1% low).
+  - **After Wave 13:** **`60.8 FPS`** avg · **`16.5 ms`** median · **`17.2 ms`** 95th · **`17.6 ms`** 99th (`56.8 FPS` 1% low), **`hud_ram = 9.34 GiB`**, `0` dropped draws.
+  - **Key Diagnostic Finding (`submit:` telemetry):** `subs = 9.0`, `pre_batched = 4.3`, `preludes = 0.0`, `end_splits = 0.0`, **`lists = 205.0`** — proving the remaining `~1.56 ms` (`between lists: 1.02 ms` + `list start: 0.54 ms`) comes directly from RAGE's own 205 parallel `CreateCommandList` objects inside its 9 submissions, requiring a deferred command-stream IR + single-list replay (or targeting top GPU shaders like `compute 6d7fe774` `1.59 ms`, `pixel 456f02b5` `0.71 ms`, and async-compute RTAS builds `0.48 ms`) for the next multi-ms FPS jump.
+
 ### Entry 24 — `2026-12-09` · Multi-Pool System RAM Trimming (-409 MiB Idle DXIL + Staging/Allocator/Arena Hygiene) & Empirical ReBAR `GPU_UPLOAD` `heapfeed` A/B Study
 - **Multi-Pool System RAM Trimming (`gpu_engine/src/pipeline.rs`, `host.rs`, `allocators.rs`, `shadow.rs`, `heapfeed.rs`, `pieces.rs`, `texevents.rs`):**
   - **Fixed `pipeline::trim_idle_dxil()` starvation (`QUIET_MS` `15s -> 2s`):** occasional background shader compiles during open-world streaming previously reset the 15s quiet timer forever; lowering the quiet window to 2s (while keeping `TRIM_INTERVAL_MS = 15s` and `make::waiting() == 0`) immediately reclaimed **`409 MiB` (`7,013` shaders)** of startup translated DXIL from System RAM in live Vice City (`hud_ram` down to **`9.50–9.68 GiB`**).

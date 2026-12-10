@@ -442,13 +442,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
-    waited_at(&wait);
     if this.is_null() {
+        waited_at(&wait, 0);
         return;
     }
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    waited_at(&wait, list.kind);
     let Some(current) = list.host.as_ref() else {
         return;
     };
@@ -482,42 +483,52 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
-/// The memory value waits have named, as the 8-byte words they read: a
-/// bottom-of-pipe value write into one of them ends its host list
-/// ([`end_at_write`]). The title waits for values in slots it keeps for
-/// the purpose and writes them every frame (its cross-queue fences), so a
-/// slot is named by the first frame's waits; a write into a slot no wait
-/// has named yet counts when its flight has run, later than its place,
-/// never earlier.
-static HAS_WAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+/// Queue bitmask for [`WAITED`]: bit 0 = graphics/direct (`kind != 2`), bit 1 = compute (`kind == 2`).
+#[inline]
+const fn queue_bit(kind: u32) -> u8 {
+    if kind == 2 { 2 } else { 1 }
+}
 
-/// Notes the memory `wait` reads ([`WAITED`]).
-fn waited_at(wait: &ValueWait) {
+/// The memory value waits have named, as the 8-byte words they read, mapped to
+/// a bitmask of which host queues (`GRAPHICS` = 1, `COMPUTE` = 2) have waited
+/// on each word. A bottom-of-pipe value write into a word only needs to split
+/// its host list (`end_at_write` + mid-submission `send_groups` signal) when
+/// the *other* host queue waits on that word; same-queue waits are already
+/// ordered strictly in FIFO queue order and satisfied by the flight's
+/// `Late::Write` record without extra command-list or `ExecuteCommandLists` splits.
+static HAS_WAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAITED: std::sync::Mutex<Option<crate::host::FastMap<u64, u8>>> = std::sync::Mutex::new(None);
+
+/// Notes the memory `wait` reads and the queue `kind` waiting on it ([`WAITED`]).
+fn waited_at(wait: &ValueWait, kind: u32) {
     let (address, bytes) = wait.place();
     if address == 0 {
         return;
     }
+    let bit = queue_bit(kind);
     let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
     let words = waited.get_or_insert_with(Default::default);
     for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
-        words.insert(word);
+        *words.entry(word).or_insert(0) |= bit;
     }
     HAS_WAITED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Whether a value wait has named any of the `bytes` at `address`
-/// ([`WAITED`]).
+/// Whether the *other* host queue (relative to `writer_kind`) has ever named
+/// any of the `bytes` at `address` in a value wait ([`WAITED`]).
 #[inline]
-fn waited(address: u64, bytes: usize) -> bool {
+fn waited_by_other_queue(writer_kind: u32, address: u64, bytes: usize) -> bool {
     if !HAS_WAITED.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
+    let other_bit = queue_bit(writer_kind) ^ 3;
     let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(words) = waited.as_ref() else {
         return false;
     };
-    (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
+    (address & !7..address + bytes as u64)
+        .step_by(8)
+        .any(|word| words.get(&word).is_some_and(|&mask| mask & other_bit != 0))
 }
 
 /// A bottom-of-pipe value write into memory a value wait has named
@@ -2635,10 +2646,15 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// submissions are sent ahead (`crate::host::late`): a submission that
 /// runs at once has nothing in the air for a queue to wait behind.
 fn write_value(this: This, address: u64, what: Written, bytes: usize) {
-    if address != 0 && crate::host::late() && host_list(this).is_some() && waited(address, bytes) {
-        crate::queues::write(crate::queues::WRITE_WAITED);
-        end_at_write(this, address, what, bytes);
-        return;
+    if address != 0 && crate::host::late() && host_list(this).is_some() {
+        // SAFETY: `this` is non-null (verified by `host_list(this).is_some()`).
+        let kind = unsafe { (*this.cast::<List>()).kind };
+        if waited_by_other_queue(kind, address, bytes) {
+            crate::queues::write(crate::queues::WRITE_WAITED);
+            end_at_write(this, address, what, bytes);
+            return;
+        }
+        crate::host::sub_stat_end_write_elided();
     }
     defer_write(this, address, what, bytes);
 }
@@ -2818,3 +2834,44 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod queue_waited_tests {
+    use super::*;
+
+    #[test]
+    fn waited_by_other_queue_tracks_graphics_vs_compute_bits() {
+        let mut slot_a: u64 = 0;
+        let mut slot_b: u64 = 0;
+        let addr_a = (&raw mut slot_a) as u64;
+        let addr_b = (&raw mut slot_b) as u64;
+        // Graphics (kind 0) waits on slot_a -> same-queue graphics writer does NOT need split,
+        // cross-queue compute writer (kind 2) DOES need split.
+        let wait_a = ValueWait {
+            address: addr_a,
+            comparison: 6,
+            reference: 1,
+            mask: None,
+        };
+        waited_at(&wait_a, 0);
+        assert!(!waited_by_other_queue(0, addr_a, 8));
+        assert!(waited_by_other_queue(2, addr_a, 8));
+
+        // Compute (kind 2) waits on slot_b -> graphics writer (kind 0) DOES need split,
+        // same-queue compute writer (kind 2) does NOT need split.
+        let wait_b = ValueWait {
+            address: addr_b,
+            comparison: 6,
+            reference: 1,
+            mask: None,
+        };
+        waited_at(&wait_b, 2);
+        assert!(waited_by_other_queue(0, addr_b, 8));
+        assert!(!waited_by_other_queue(2, addr_b, 8));
+
+        // If graphics ALSO waits on slot_b, both queues must split on slot_b.
+        waited_at(&wait_b, 0);
+        assert!(waited_by_other_queue(0, addr_b, 8));
+        assert!(waited_by_other_queue(2, addr_b, 8));
+    }
+}
