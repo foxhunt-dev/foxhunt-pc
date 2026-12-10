@@ -34,6 +34,7 @@ static OPT_VIEW_MIRROR: AtomicU8 = AtomicU8::new(UNSET);
 static OPT_LIST_REUSE: AtomicU8 = AtomicU8::new(UNSET);
 static OPT_RELEASE_HELD: AtomicU8 = AtomicU8::new(UNSET);
 static OPT_DEFERRED_MERGE: AtomicU8 = AtomicU8::new(UNSET);
+static OPT_PARALLEL_REPLAY: AtomicU8 = AtomicU8::new(UNSET);
 
 #[inline]
 pub fn fast_heap_tables() -> bool {
@@ -110,19 +111,46 @@ pub fn set_opt_deferred_merge(on: bool) {
     store_flag(&OPT_DEFERRED_MERGE, on);
 }
 
+#[inline]
+pub fn opt_parallel_replay() -> bool {
+    load_flag(
+        &OPT_PARALLEL_REPLAY,
+        "FOXHUNT_PARALLEL_REPLAY",
+        "parallel multi-threaded deferred command-stream replay",
+    )
+}
+
+/// Target op count per parallel replay chunk (`FOXHUNT_REPLAY_CHUNK_OPS`, default `1600`).
+#[inline]
+pub fn replay_chunk_ops() -> usize {
+    static CHUNK_OPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CHUNK_OPS.get_or_init(|| {
+        let val = std::env::var("FOXHUNT_REPLAY_CHUNK_OPS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(1600);
+        tracing::info!(
+            chunk_ops = val,
+            "perf: parallel replay chunk target ops (FOXHUNT_REPLAY_CHUNK_OPS)"
+        );
+        val
+    })
+}
+
 /// Maximum number of recorded ops in a deferred `CmdStream` before the
 /// `HostList` auto-materializes to Direct Mode on the title worker thread
-/// (`FOXHUNT_DEFERRED_MAX_OPS`, default `256`; `0` = unlimited).
-/// Keeps giant draw lists recording in parallel across title worker cores
-/// while merging all small/medium lists into pooled command lists at submit.
+/// (`FOXHUNT_DEFERRED_MAX_OPS`; default `0` = unlimited when parallel replay is
+/// active, or `256` when parallel replay is disabled).
 #[inline]
 pub fn deferred_max_ops() -> usize {
     static MAX_OPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX_OPS.get_or_init(|| {
+        let default_val = if opt_parallel_replay() { 0 } else { 256 };
         let val = std::env::var("FOXHUNT_DEFERRED_MAX_OPS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(256);
+            .unwrap_or(default_val);
         tracing::info!(
             max_ops = val,
             "perf: deferred merge auto-materialize threshold (FOXHUNT_DEFERRED_MAX_OPS)"

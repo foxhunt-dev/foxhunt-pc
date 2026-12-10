@@ -11605,25 +11605,151 @@ impl Host {
             lists.push(Some(out));
         };
         let depth_bounds_ok = self.depth_bounds();
-        let mut merged_cmd: Option<(crate::allocators::Lease, CopyCmd, crate::cmdstream::ReplayState)> = None;
-        let flush_merged_cmd = |merged: &mut Option<(crate::allocators::Lease, CopyCmd, crate::cmdstream::ReplayState)>,
-                                lists: &mut Vec<Option<ID3D12CommandList>>| {
-            let Some((lease, cmd, state)) = merged.take() else {
-                return;
-            };
-            if state.heaps_elided > 0 {
-                SUB_STATS[10].fetch_add(u64::from(state.heaps_elided), Ordering::Relaxed);
+        let parallel_replay = crate::perf_flags::opt_parallel_replay();
+        let chunk_ops = crate::perf_flags::replay_chunk_ops();
+
+        enum SendReplayItem {
+            Barriers(crate::barriers::MergedBarriers),
+            List(*const HostList),
+        }
+        // SAFETY: `HostList` pointers come from `runs` which outlives `PendingReplays`
+        // (guaranteed by `PendingReplays::Drop`), and all D3D12 COM pointers inside
+        // `MergedBarriers` and `CmdStream` are free-threaded and kept alive by `runs`.
+        unsafe impl Send for SendReplayItem {}
+
+        struct ReplayDone {
+            lease: crate::allocators::Lease,
+            cmd: CopyCmd,
+            heaps_elided: u32,
+            roots_elided: u32,
+        }
+        // SAFETY: `Lease` and `CopyCmd` wrap free-threaded D3D12 objects.
+        unsafe impl Send for ReplayDone {}
+
+        struct PendingReplays {
+            jobs: Vec<(usize, std::sync::Arc<crate::cmdstream::ReplaySlot<ReplayDone>>)>,
+        }
+        impl PendingReplays {
+            fn join_into(
+                &mut self,
+                lists: &mut [Option<ID3D12CommandList>],
+                slot_shift: usize,
+                this_submission: u64,
+            ) {
+                for (slot_idx, slot) in self.jobs.drain(..) {
+                    let done = slot.wait();
+                    if done.heaps_elided > 0 {
+                        SUB_STATS[10].fetch_add(u64::from(done.heaps_elided), Ordering::Relaxed);
+                    }
+                    if done.roots_elided > 0 {
+                        SUB_STATS[11].fetch_add(u64::from(done.roots_elided), Ordering::Relaxed);
+                    }
+                    let out = done.cmd.cmd.clone();
+                    keep_barrier_list(this_submission, done.lease, done.cmd);
+                    lists[slot_idx + slot_shift] = Some(out);
+                }
             }
-            if state.roots_elided > 0 {
-                SUB_STATS[11].fetch_add(u64::from(state.roots_elided), Ordering::Relaxed);
+        }
+        impl Drop for PendingReplays {
+            fn drop(&mut self) {
+                // Guarantee all worker jobs finish before `runs` / `self` can leave scope.
+                for (_, slot) in self.jobs.drain(..) {
+                    let _ = slot.wait();
+                }
+            }
+        }
+
+        fn execute_replay_chunk(
+            host: &Host,
+            depth_bounds_ok: bool,
+            items: Vec<SendReplayItem>,
+        ) -> ReplayDone {
+            let Some((lease, cmd)) = host.barrier_list() else {
+                fail(format_args!("no direct list for merged deferred command stream"));
+            };
+            let Some(list7) = &cmd.list7 else {
+                fail(format_args!("merged deferred list is no ID3D12GraphicsCommandList7"));
+            };
+            let mut state = crate::cmdstream::ReplayState::new(depth_bounds_ok);
+            for item in items {
+                match item {
+                    SendReplayItem::Barriers(mut mb) => {
+                        mb.record_and_clear(list7);
+                    }
+                    SendReplayItem::List(ptr) => {
+                        // SAFETY: `runs` outlives all replay workers (`PendingReplays::Drop`).
+                        let list = unsafe { &*ptr };
+                        list.replay_cmd_stream(host, &cmd.list, list7, &mut state);
+                    }
+                }
             }
             // SAFETY: open direct list just replayed with valid commands.
             if let Err(e) = unsafe { cmd.list.Close() } {
                 fail(format_args!("merged deferred command list did not close ({e})"));
             }
-            let out = cmd.cmd.clone();
-            keep_barrier_list(this_submission, lease, cmd);
-            lists.push(Some(out));
+            ReplayDone {
+                lease,
+                cmd,
+                heaps_elided: state.heaps_elided,
+                roots_elided: state.roots_elided,
+            }
+        }
+
+        let mut pending_replays = PendingReplays { jobs: Vec::new() };
+        let mut pending_run: Vec<(SendReplayItem, usize)> = Vec::new();
+        let mut pending_ops = 0usize;
+        let flush_deferred_run = |pending_run: &mut Vec<(SendReplayItem, usize)>,
+                                  pending_ops: &mut usize,
+                                  pending_replays: &mut PendingReplays,
+                                  lists: &mut Vec<Option<ID3D12CommandList>>| {
+            if pending_run.is_empty() {
+                return;
+            }
+            let total_ops = *pending_ops;
+            *pending_ops = 0;
+            // Fast inline path when parallel replay is disabled or the run is tiny (< 128 ops).
+            if !parallel_replay || total_ops < 128 {
+                let items: Vec<SendReplayItem> = pending_run.drain(..).map(|(it, _)| it).collect();
+                let done = execute_replay_chunk(self, depth_bounds_ok, items);
+                if done.heaps_elided > 0 {
+                    SUB_STATS[10].fetch_add(u64::from(done.heaps_elided), Ordering::Relaxed);
+                }
+                if done.roots_elided > 0 {
+                    SUB_STATS[11].fetch_add(u64::from(done.roots_elided), Ordering::Relaxed);
+                }
+                let out = done.cmd.cmd.clone();
+                keep_barrier_list(this_submission, done.lease, done.cmd);
+                lists.push(Some(out));
+                return;
+            }
+            let op_counts: Vec<usize> = pending_run.iter().map(|(_, ops)| *ops).collect();
+            let ranges = crate::cmdstream::partition_replay_chunks(
+                &op_counts,
+                chunk_ops,
+                crate::cmdstream::REPLAY_WORKERS,
+            );
+            let mut all_items: Vec<Option<SendReplayItem>> =
+                pending_run.drain(..).map(|(it, _)| Some(it)).collect();
+            let host_addr = std::ptr::from_ref(self) as usize;
+            for range in ranges {
+                let mut chunk_items = Vec::with_capacity(range.len());
+                for slot in &mut all_items[range] {
+                    if let Some(it) = slot.take() {
+                        chunk_items.push(it);
+                    }
+                }
+                if chunk_items.is_empty() {
+                    continue;
+                }
+                let slot_idx = lists.len();
+                lists.push(None);
+                let job = crate::cmdstream::ReplaySlot::spawn(move || {
+                    // SAFETY: `self` outlives all replay workers (`PendingReplays::Drop`).
+                    let host = unsafe { &*(host_addr as *const Host) };
+                    execute_replay_chunk(host, depth_bounds_ok, chunk_items)
+                });
+                pending_replays.jobs.push((slot_idx, job));
+            }
         };
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -11661,12 +11787,12 @@ impl Host {
                 && repeat.syncs
                 && let Some(sync) = self.sync_list(this_submission, &mut merged_barriers)
             {
-                flush_merged_cmd(&mut merged_cmd, &mut lists);
+                flush_deferred_run(&mut pending_run, &mut pending_ops, &mut pending_replays, &mut lists);
                 flush_merged(&mut merged_barriers, &mut lists);
                 lists.push(Some(sync));
             }
             if let Some(prelude) = list.prelude(&mut noted, &mut merged_barriers) {
-                flush_merged_cmd(&mut merged_cmd, &mut lists);
+                flush_deferred_run(&mut pending_run, &mut pending_ops, &mut pending_replays, &mut lists);
                 SUB_STATS[4].fetch_add(1, Ordering::Relaxed);
                 lists.push(Some(prelude));
             }
@@ -11677,7 +11803,7 @@ impl Host {
             // where all draws were culled — D3D12 state does not carry across lists),
             // is skipped to eliminate empty command-list GPU preamble/drain bubbles.
             // Consecutive barrier-only lists are coalesced into a single pooled DIRECT
-            // command list (or folded directly into the open merged command list).
+            // command list (or folded directly into the merged deferred replay chunk).
             // Never skip Foxhunt's own internal lists (`own == true`, e.g. swapchain present copy).
             let empty_no_ops = !own
                 && late
@@ -11694,28 +11820,20 @@ impl Host {
                 crate::allocators::skipped();
             } else if !own && late && list.is_deferred() {
                 list.layouts_submitted();
-                if !list.cmd_stream_empty() {
-                    if merged_cmd.is_none() {
-                        let Some((lease, cmd)) = self.barrier_list() else {
-                            fail(format_args!("no direct list for merged deferred command stream"));
-                        };
-                        merged_cmd = Some((lease, cmd, crate::cmdstream::ReplayState::new(depth_bounds_ok)));
-                    }
-                    let (_, cmd, state) = merged_cmd.as_mut().unwrap();
-                    let Some(list7) = &cmd.list7 else {
-                        fail(format_args!("merged deferred list is no ID3D12GraphicsCommandList7"));
-                    };
+                let ops = list.cmd_stream_op_count();
+                if ops > 0 {
                     if !merged_barriers.is_empty() {
-                        merged_barriers.record_and_clear(list7);
+                        pending_run.push((SendReplayItem::Barriers(std::mem::take(&mut merged_barriers)), 0));
                     }
-                    list.replay_cmd_stream(self, &cmd.list, list7, state);
+                    pending_run.push((SendReplayItem::List(std::ptr::from_ref(*list)), ops));
+                    pending_ops += ops;
                     SUB_STATS[8].fetch_add(1, Ordering::Relaxed);
                 } else {
                     crate::allocators::skipped();
                 }
                 crate::hudless::submitted(list.take_hudless());
             } else {
-                flush_merged_cmd(&mut merged_cmd, &mut lists);
+                flush_deferred_run(&mut pending_run, &mut pending_ops, &mut pending_replays, &mut lists);
                 flush_merged(&mut merged_barriers, &mut lists);
                 if list.is_deferred() {
                     // Synchronous / non-late fallback: materialize directly onto its own list.
@@ -11739,13 +11857,10 @@ impl Host {
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
             if late && list.ends_at_write() {
-                if !merged_barriers.is_empty()
-                    && let Some((_, cmd, _)) = merged_cmd.as_mut()
-                    && let Some(list7) = &cmd.list7
-                {
-                    merged_barriers.record_and_clear(list7);
+                if !merged_barriers.is_empty() && !pending_run.is_empty() {
+                    pending_run.push((SendReplayItem::Barriers(std::mem::take(&mut merged_barriers)), 0));
                 }
-                flush_merged_cmd(&mut merged_cmd, &mut lists);
+                flush_deferred_run(&mut pending_run, &mut pending_ops, &mut pending_replays, &mut lists);
                 flush_merged(&mut merged_barriers, &mut lists);
                 ends.push(lists.len());
             }
@@ -11755,7 +11870,7 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         // Fold trailing `merged_barriers` into `copyback::behind` if present,
-        // or straight into the open `merged_cmd` if `copyback::behind` is None.
+        // or straight into the trailing deferred replay chunk if `copyback::behind` is None.
         let behind_list = if !own {
             crate::copyback::behind(
                 self,
@@ -11767,13 +11882,10 @@ impl Host {
         } else {
             None
         };
-        if !merged_barriers.is_empty()
-            && let Some((_, cmd, _)) = merged_cmd.as_mut()
-            && let Some(list7) = &cmd.list7
-        {
-            merged_barriers.record_and_clear(list7);
+        if !merged_barriers.is_empty() && !pending_run.is_empty() {
+            pending_run.push((SendReplayItem::Barriers(std::mem::take(&mut merged_barriers)), 0));
         }
-        flush_merged_cmd(&mut merged_cmd, &mut lists);
+        flush_deferred_run(&mut pending_run, &mut pending_ops, &mut pending_replays, &mut lists);
         if let Some(behind) = behind_list {
             lists.push(Some(behind));
         }
@@ -11894,7 +12006,7 @@ impl Host {
         }
         record_stage(7, &mut prep_mark);
         let had_batched_pre = !pre_lists.is_empty();
-        if had_batched_pre {
+        let pre_n = if had_batched_pre {
             // Prepend layer upload lists right into this submission's single
             // `ExecuteCommandLists`, shifting mid-submission `ends` offsets.
             let pre_n = pre_lists.len();
@@ -11906,9 +12018,14 @@ impl Host {
             // Defer `sends_at` update to the submission's own fence signal below
             // so we avoid an extra `Signal()` before `pre_lists` have executed.
             self.sends_made.store(false, Ordering::Relaxed);
+            pre_n
         } else {
             self.sends_signal(&mut submitted, late);
-        }
+            0
+        };
+        // Join all asynchronous parallel replay chunks (which ran concurrently with
+        // batch.flush, snapshots, texture_send, small_and_heap_send, sparse, and card_before).
+        pending_replays.join_into(&mut lists, pre_n, this_submission);
         record_stage(8, &mut prep_mark);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
@@ -12547,8 +12664,8 @@ impl HostList {
     }
 
     #[inline]
-    fn cmd_stream_empty(&self) -> bool {
-        unsafe { self.cmd_stream.get_ref().is_empty() }
+    fn cmd_stream_op_count(&self) -> usize {
+        unsafe { self.cmd_stream.get_ref().op_count() }
     }
 
     #[inline]

@@ -1335,9 +1335,169 @@ impl ReplayState {
     }
 }
 
+/// Persistent low-latency worker pool for parallel `CmdStream` replay inside
+/// `Host::submit` (`FOXHUNT_PARALLEL_REPLAY`). Workers stay parked at 0% CPU
+/// when idle and execute replayed command-list chunks concurrently with both
+/// each other and `Host::submit`'s buffer-upload / snapshot stages.
+pub(crate) const REPLAY_WORKERS: usize = 4;
+
+struct ReplayPool {
+    queue: std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>>,
+    cv: std::sync::Condvar,
+}
+
+impl ReplayPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<ReplayPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let pool = ReplayPool {
+                queue: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(32)),
+                cv: std::sync::Condvar::new(),
+            };
+            // Pointer to OnceLock storage is not yet initialized inside `get_or_init`,
+            // so we start workers in `spawn_once()` right below.
+            pool
+        })
+    }
+
+    fn ensure_started() -> &'static Self {
+        let pool = Self::global();
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            for idx in 0..REPLAY_WORKERS {
+                let _ = std::thread::Builder::new()
+                    .name(format!("foxhunt-replay-{idx}"))
+                    .spawn(move || {
+                        loop {
+                            let task = {
+                                let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if let Some(t) = q.pop_front() {
+                                        break t;
+                                    }
+                                    q = pool.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            task();
+                        }
+                    });
+            }
+        });
+        pool
+    }
+}
+
+/// Completion slot for one asynchronously replayed chunk.
+pub(crate) struct ReplaySlot<T> {
+    done: std::sync::Mutex<Option<T>>,
+    cv: std::sync::Condvar,
+}
+
+impl<T: Send + 'static> ReplaySlot<T> {
+    pub(crate) fn spawn(work: impl FnOnce() -> T + Send + 'static) -> std::sync::Arc<Self> {
+        let slot = std::sync::Arc::new(Self {
+            done: std::sync::Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        });
+        let s = slot.clone();
+        let pool = ReplayPool::ensure_started();
+        {
+            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(Box::new(move || {
+                let result = work();
+                let mut guard = s.done.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(result);
+                s.cv.notify_one();
+            }));
+        }
+        pool.cv.notify_one();
+        slot
+    }
+
+    pub(crate) fn wait(&self) -> T {
+        let mut guard = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(val) = guard.take() {
+                return val;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Partitions a slice of per-item op counts into `1..=max_chunks` contiguous
+/// non-empty ranges targeting `chunk_ops` per chunk while keeping zero-op
+/// barrier items attached to the chunk of the list they precede.
+pub(crate) fn partition_replay_chunks(
+    op_counts: &[usize],
+    chunk_ops: usize,
+    max_chunks: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let n = op_counts.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let total: usize = op_counts.iter().sum();
+    let max_chunks = max_chunks.max(1);
+    if max_chunks == 1 || chunk_ops == 0 || total <= chunk_ops {
+        return vec![0..n];
+    }
+    let desired = total.div_ceil(chunk_ops).min(max_chunks);
+    let target = total.div_ceil(desired);
+    let mut out = Vec::with_capacity(desired);
+    let mut start = 0usize;
+    let mut acc = 0usize;
+    let mut has_nonzero = false;
+    for (i, &ops) in op_counts.iter().enumerate() {
+        acc += ops;
+        if ops > 0 {
+            has_nonzero = true;
+        }
+        // Only cut AFTER a non-zero (list) item, leaving at least 1 item for the next chunk.
+        let remaining_chunks = desired - out.len();
+        if remaining_chunks > 1 && has_nonzero && acc >= target && i + 1 < n {
+            // Do not split if every remaining item is a zero-op barrier item.
+            if op_counts[i + 1..].iter().any(|&x| x > 0) {
+                out.push(start..i + 1);
+                start = i + 1;
+                acc = 0;
+                has_nonzero = false;
+            }
+        }
+    }
+    if start < n {
+        out.push(start..n);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_pool_runs_parallel_slots_and_returns_results() {
+        let slots: Vec<_> = (0..8u32)
+            .map(|i| ReplaySlot::spawn(move || i * i + 1))
+            .collect();
+        let results: Vec<u32> = slots.iter().map(|s| s.wait()).collect();
+        assert_eq!(results, vec![1, 2, 5, 10, 17, 26, 37, 50]);
+    }
+
+    #[test]
+    fn partition_replay_chunks_balances_and_keeps_barriers_attached() {
+        // 0 = barrier item, >0 = list op count
+        let ops = [0, 600, 700, 0, 800, 900, 0];
+        let chunks = partition_replay_chunks(&ops, 1200, 4);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], 0..3); // [barrier, 600, 700] = 1300 ops
+        assert_eq!(chunks[1], 3..7); // [barrier, 800, 900, trailing barrier] = 1700 ops
+
+        // Small run stays single chunk
+        assert_eq!(partition_replay_chunks(&[0, 400, 300], 1200, 4), vec![0..3]);
+        // Single giant list cannot be split
+        assert_eq!(partition_replay_chunks(&[0, 5000, 0], 1200, 4), vec![0..3]);
+    }
 
     #[test]
     fn replay_state_deduplicates_heaps_roots_pso_and_invalidates_roots_on_heap_change() {
