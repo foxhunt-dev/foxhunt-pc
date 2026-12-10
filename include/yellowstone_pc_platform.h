@@ -51,11 +51,15 @@ HRESULT pc_dstorage_get_factory(const GUID* iid, void** out_factory);
 
 using PcDsWriteNotifyFn = void (*)(uintptr_t addr, size_t len);
 using PcDsBcpackFn      = int32_t (*)(uint8_t bc_fmt, const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len);
+using PcDsZlibFn        = int32_t (*)(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap, size_t* out_written);
 using PcDsMipsDestFn    = void* (*)(uintptr_t addr, size_t len);
 using PcDsMipsLandedFn  = void (*)(void* token, uint32_t ok);
 
 /// Registers GPU memory write-tracking and BCPack texture decoding callbacks for DirectStorage.
 void pc_dstorage_set_gpu_hooks(PcDsWriteNotifyFn write_begin, PcDsWriteNotifyFn write_end, PcDsBcpackFn bcpack_fn);
+
+/// Registers high-speed SIMD Zlib/DEFLATE decompression callback for DirectStorage.
+void pc_dstorage_set_zlib_hook(PcDsZlibFn zlib_fn);
 
 /// Registers streamed-mip transient-buffer destination tracking callbacks for DirectStorage.
 void pc_dstorage_set_mips_hooks(PcDsMipsDestFn dest_fn, PcDsMipsLandedFn landed_fn);
@@ -83,6 +87,11 @@ HRESULT pc_d3d12_create_device(PcRenderer* renderer, void* adapter, const uint32
 
 /// Returns the detected fast L3/V-Cache/P-core affinity mask (0 if uniform/free).
 uint64_t pc_platform_fast_core_mask();
+
+/// Returns the complement background-core affinity mask (e.g. CCD1 on dual-CCD X3D
+/// CPUs or E-cores on Intel hybrid CPUs) for offloading DirectStorage decompression
+/// workers off the V-Cache render cluster (0 if uniform/single-cluster).
+uint64_t pc_platform_bg_core_mask();
 
 /// Detects the active PC input device for button prompts:
 /// 0 = Keyboard/Mouse (no pad), 1 = Xbox/XInput, 2 = PlayStation DualSense/DS4.

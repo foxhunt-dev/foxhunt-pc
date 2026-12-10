@@ -2796,6 +2796,19 @@ uint64_t pc_platform_fast_core_mask() {
     return static_cast<uint64_t>(g_fast_core_mask);
 }
 
+uint64_t pc_platform_bg_core_mask() {
+    const uint64_t fast = static_cast<uint64_t>(g_fast_core_mask);
+    if (fast == 0u) return 0u;
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) || proc_mask == 0u) {
+        return 0u;
+    }
+    const uint64_t bg = static_cast<uint64_t>(proc_mask) & ~fast;
+    uint32_t bits = 0u;
+    for (uint64_t m = bg; m; m &= (m - 1u)) ++bits;
+    return (bits >= 2u) ? bg : 0u;
+}
+
 uint32_t pc_platform_detected_pad_kind() {
     {
         std::lock_guard<std::mutex> lk(g_gi.mtx);

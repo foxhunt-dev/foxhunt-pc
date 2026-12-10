@@ -916,6 +916,7 @@ static void ensure_gpu_bridge_initialized() {
             &ys_gpu_notify_kernel_write_begin,
             &ys_gpu_notify_kernel_wrote,
             &ys_gpu_decode_bcpack);
+        pc_dstorage_set_zlib_hook(&ys_gpu_inflate_zlib);
         pc_dstorage_set_mips_hooks(
             &ys_gpu_mips_destination,
             &ys_gpu_mips_landed);

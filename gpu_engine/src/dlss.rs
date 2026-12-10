@@ -74,7 +74,7 @@ const DEFAULT: u32 = u32::MAX;
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
-/// Requested DLSS render preset (`0` = env/default `PRESET_M`, else `1..=15` = A..O).
+/// Requested DLSS render preset (`0` = auto K for DLAA/Quality/Balanced & M for Performance, else `1..=15` = A..O).
 static ASKED_PRESET: AtomicU32 = AtomicU32::new(0);
 
 /// What the title is answered with: the scale's bits (0..32), upscaler (32..40),
@@ -128,14 +128,22 @@ fn upscaler_of(taken: u64) -> u32 {
     ((taken >> UPSCALER_SHIFT) & 0xFF) as u32
 }
 
-/// The active DLSS render preset (`1..=15` for A..O; defaults to env `FOXHUNT_DLSS_PRESET` or M).
-pub fn current_preset() -> u32 {
+/// Explicit user-requested DLSS render preset (`1..=15` for A..O), if set via
+/// Pause Menu (`ask_preset`) or `FOXHUNT_DLSS_PRESET`. `None` selects NVIDIA's
+/// recommended per-mode Transformer defaults (Preset K for DLAA/Quality/Balanced,
+/// Preset M for Performance/Ultra Performance).
+fn explicit_preset() -> Option<u32> {
     let asked = ASKED_PRESET.load(Relaxed);
     if (1..=15).contains(&asked) {
-        asked
-    } else {
-        preset()
+        return Some(asked);
     }
+    env_preset()
+}
+
+/// The active DLSS render preset (`1..=15` for A..O; defaults to Preset K for
+/// DLAA/Quality/Balanced to minimize sub-pixel edge/foliage shimmer).
+pub fn current_preset() -> u32 {
+    explicit_preset().unwrap_or(PRESET_K)
 }
 
 /// Requests a live DLSS render preset (`0` = default M, `5` = E, `10` = J, `11` = K, `12` = L, `13` = M).
@@ -347,8 +355,11 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K` (11): NVIDIA's Transformer v1 default
+/// for DLAA, Quality and Balanced (cleanest edges, minimal foliage/wire shimmer).
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M` (13): Transformer v2 tuned for
+/// Performance and Ultra Performance.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -651,21 +662,47 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`FOXHUNT_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("FOXHUNT_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+/// Explicit preset asked via `FOXHUNT_DLSS_PRESET` (a letter A..O or 1..15).
+fn env_preset() -> Option<u32> {
+    let v = std::env::var("FOXHUNT_DLSS_PRESET").ok()?;
+    let v = v.trim();
+    if let Ok(n) = v.parse::<u32>() {
+        return (1..=15).contains(&n).then_some(n);
     }
+    match v.to_ascii_uppercase().as_bytes() {
+        [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
+        _ => None,
+    }
+}
+
+/// Whether RAGE's FidelityFX reactive & transparency masks (`desc+0xD8`, `desc+0x108`)
+/// are forwarded to NGX DLSS (`FOXHUNT_DLSS_MASKS`, default ON).
+#[inline]
+fn dlss_masks_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FOXHUNT_DLSS_MASKS")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+    })
+}
+
+/// Maps `FfxApiResourceState` bits to legacy `D3D12_RESOURCE_STATES` for
+/// transitioning RAGE's mask-pass UAV outputs (`reactive`/`transparency`)
+/// into compute-read for NGX DLSS and back.
+#[inline]
+fn ffx_legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+        (crate::ffx::STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),
+        (1 << 4, 0x800),
+        (1 << 5, 0x400),
+        (1 << 6, 0x200),
+        (1 << 8, 0x4),
+        (1 << 9, 0x10),
+        (1 << 0, 0),
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
 
 fn preset_name(preset: u32) -> String {
@@ -768,7 +805,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: FOXHUNT_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let preset = current_preset();
     let negate_jitter = std::env::var("FOXHUNT_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1172,17 +1209,24 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    let active_preset = current_preset();
+    let explicit = explicit_preset();
+    let quality_preset = explicit.unwrap_or(PRESET_K);
+    let perf_preset = explicit.unwrap_or(PRESET_M);
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
+        c"DLSS.Hint.Render.Preset.UltraQuality",
         c"DLSS.Hint.Render.Preset.Quality",
         c"DLSS.Hint.Render.Preset.Balanced",
+    ] {
+        map.set_u32(hint, quality_preset);
+    }
+    for hint in [
         c"DLSS.Hint.Render.Preset.Performance",
         c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, active_preset);
+        map.set_u32(hint, perf_preset);
     }
+    let active_preset = if matches!(quality, 0 | 3) { perf_preset } else { quality_preset };
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
@@ -1276,10 +1320,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
-    // `FfxApiResource`: the resource first, 0x30 bytes each.
+    // `FfxApiResource`: the resource first (+0x00), state at +0x28, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) =
-        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let res_state = |offset: usize| read::<u32>(desc, offset + 0x28);
+    let (color, depth, vectors, exposure, reactive, transparency, out) = (
+        resource(0x18),
+        resource(0x48),
+        resource(0x78),
+        resource(0xA8),
+        resource(0xD8),
+        resource(0x108),
+        resource(0x138),
+    );
+    let (reactive_state, trans_state) = (res_state(0xD8), res_state(0x108));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1317,6 +1370,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
+                reactive_given = !reactive.is_null(),
+                transparency_given = !transparency.is_null(),
                 upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
                 "upscaler: the title's first upscaler dispatch"
             );
@@ -1362,6 +1417,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        // Forward RAGE's FidelityFX reactive & transparency/composition masks to
+        // NGX DLSS so foliage, fences, glass, water, and particles stop shimmering.
+        // RAGE leaves masks written by `gctx_ffx_dispatch_pass_q` in UAV state,
+        // so transition any non-compute-read mask into NON_PIXEL_SHADER_RESOURCE
+        // for `ngx.evaluate` and restore its original layout immediately after.
+        let use_masks = dlss_masks_on();
+        let mut mask_moves: [(This, u32); 2] = [(std::ptr::null_mut(), 0); 2];
+        let mut mask_move_len = 0usize;
+        let mut prep_mask = |res: This, st: u32| -> Option<*mut c_void> {
+            if !use_masks || res.is_null() {
+                return None;
+            }
+            if crate::resource::host_side(res).is_some() && (st & crate::ffx::STATE_COMPUTE_READ) == 0 {
+                let from = ffx_legacy_state(st);
+                crate::barriers::title_transition(list, res as usize, u32::MAX, from, 0x40);
+                mask_moves[mask_move_len] = (res, from);
+                mask_move_len += 1;
+            }
+            input(list, res)
+        };
+        let reactive_ptr = prep_mask(reactive, reactive_state).unwrap_or(std::ptr::null_mut());
+        let trans_ptr = prep_mask(transparency, trans_state).unwrap_or(std::ptr::null_mut());
         list.mark_gpu_op();
         let raw = list.direct_list().as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
@@ -1400,6 +1477,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
+            for &(res, from) in &mask_moves[..mask_move_len] {
+                crate::barriers::title_transition(list, res as usize, u32::MAX, 0x40, from);
+            }
             if made_here {
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
@@ -1415,6 +1495,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_ptr);
+            map.set_i32(c"DLSS.Input.Bias.Current.Color.Active", i32::from(!reactive_ptr.is_null()));
+            map.set_resource(c"TransparencyMask", trans_ptr);
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -1429,6 +1512,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
+        for &(res, from) in &mask_moves[..mask_move_len] {
+            crate::barriers::title_transition(list, res as usize, u32::MAX, 0x40, from);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.

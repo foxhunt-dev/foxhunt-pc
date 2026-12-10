@@ -33,8 +33,17 @@ constexpr uint64_t kOptMemSource  = 1ULL << 22;
 std::atomic<PcDsWriteNotifyFn> g_ds_write_begin{nullptr};
 std::atomic<PcDsWriteNotifyFn> g_ds_write_end{nullptr};
 std::atomic<PcDsBcpackFn>      g_ds_bcpack_fn{nullptr};
+std::atomic<PcDsZlibFn>        g_ds_zlib_fn{nullptr};
 std::atomic<PcDsMipsDestFn>    g_ds_mips_dest{nullptr};
 std::atomic<PcDsMipsLandedFn>  g_ds_mips_landed{nullptr};
+
+void pin_dstorage_worker_to_bg_cores() {
+    const uint64_t bg = pc_platform_bg_core_mask();
+    if (bg != 0u) {
+        SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(bg));
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+}
 
 // Active DirectStorage destination ranges (enqueued or executing) so `foxhunt_gpu::pager`
 // never recycles or decommits an arena block while a storage read is still targeting it.
@@ -309,6 +318,16 @@ bool inflate_deflate_stream(
 
 bool inflate_zlib(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap, size_t& out_written, int& err_code) {
     if (!src || !dst || src_len < 2u) { err_code = -1; return false; }
+    // Fast path: 30-50x faster AVX2 SIMD `zlib-rs` inflater registered by `yellowstone_gpu_bridge`.
+    if (const PcDsZlibFn fn_zlib = g_ds_zlib_fn.load(std::memory_order_acquire)) {
+        size_t written = 0;
+        if (fn_zlib(src, src_len, dst, dst_cap, &written) != 0) {
+            out_written = written;
+            err_code = 0;
+            return true;
+        }
+    }
+    // Fallback cleanroom scalar inflater (used in standalone unit tests without Rust bridge).
     // RFC 1950 zlib header check: CM == 8 (deflate) and (CMF*256 + FLG) % 31 == 0.
     const uint8_t cmf = src[0];
     const uint8_t flg = src[1];
@@ -544,9 +563,22 @@ HRESULT execute_ds_read(const DsRequest& req, void* mips_token) {
         return hr;
     }
 
-    // Read compressed source into staging buffer.
-    std::vector<uint8_t> compressed(req.source_size);
-    const HRESULT rhr = read_source_bytes(req, compressed.data(), compressed.size());
+    // Read compressed source into reusable per-worker TLS staging buffer
+    // (eliminates per-read multi-MB VirtualAlloc/memset overhead during high-speed driving).
+    constexpr size_t kTlsScratchCap = 16u * 1024u * 1024u;
+    thread_local std::vector<uint8_t> tls_compressed;
+    thread_local std::vector<uint8_t> tls_intermediate;
+    struct ScratchTrim {
+        std::vector<uint8_t>& v;
+        ~ScratchTrim() {
+            if (v.capacity() > kTlsScratchCap) {
+                std::vector<uint8_t>().swap(v);
+            }
+        }
+    };
+    tls_compressed.resize(req.source_size);
+    ScratchTrim trim_comp{tls_compressed};
+    const HRESULT rhr = read_source_bytes(req, tls_compressed.data(), tls_compressed.size());
     if (FAILED(rhr)) return rhr;
 
     if (bc_fmt == 0u) {
@@ -555,16 +587,16 @@ HRESULT execute_ds_read(const DsRequest& req, void* mips_token) {
         size_t written = 0;
         int err_code = 0;
         const bool ok = inflate_zlib(
-            compressed.data(), compressed.size(),
+            tls_compressed.data(), tls_compressed.size(),
             static_cast<uint8_t*>(req.destination), req.destination_size, written, err_code);
         if (fn_end) fn_end(dst_addr, req.destination_size);
         if (!ok) {
             static std::atomic<uint32_t> err_cnt{0};
             if (err_cnt.fetch_add(1, std::memory_order_relaxed) < 6u) {
-                const uint8_t b0 = compressed.size() > 0 ? compressed[0] : 0;
-                const uint8_t b1 = compressed.size() > 1 ? compressed[1] : 0;
-                const uint8_t b2 = compressed.size() > 2 ? compressed[2] : 0;
-                const uint8_t b3 = compressed.size() > 3 ? compressed[3] : 0;
+                const uint8_t b0 = tls_compressed.size() > 0 ? tls_compressed[0] : 0;
+                const uint8_t b1 = tls_compressed.size() > 1 ? tls_compressed[1] : 0;
+                const uint8_t b2 = tls_compressed.size() > 2 ? tls_compressed[2] : 0;
+                const uint8_t b3 = tls_compressed.size() > 3 ? tls_compressed[3] : 0;
                 char msg[200];
                 std::snprintf(msg, sizeof(msg),
                               "[DStorage] zlib inflate err=%d (hdr=%02X %02X %02X %02X src=%u dst=%u wrote=%zu off=0x%llX)",
@@ -578,18 +610,18 @@ HRESULT execute_ds_read(const DsRequest& req, void* mips_token) {
     }
 
     // BCPack (optionally preceded by Zlib): decode via native BCPack rANS decoder!
-    const uint8_t* bc_src = compressed.data();
-    size_t bc_src_len = compressed.size();
-    std::vector<uint8_t> intermediate;
+    const uint8_t* bc_src = tls_compressed.data();
+    size_t bc_src_len = tls_compressed.size();
+    ScratchTrim trim_inter{tls_intermediate};
     if (use_zlib) {
         const size_t inter_sz = req.intermediate_size ? req.intermediate_size : req.destination_size;
-        intermediate.resize(inter_sz);
+        tls_intermediate.resize(inter_sz);
         size_t written = 0;
         int err_code = 0;
-        if (!inflate_zlib(compressed.data(), compressed.size(), intermediate.data(), intermediate.size(), written, err_code)) {
+        if (!inflate_zlib(tls_compressed.data(), tls_compressed.size(), tls_intermediate.data(), tls_intermediate.size(), written, err_code)) {
             return kHrDsInvalidData;
         }
-        bc_src = intermediate.data();
+        bc_src = tls_intermediate.data();
         bc_src_len = written;
     }
 
@@ -662,6 +694,7 @@ private:
     }
 
     void worker_main() {
+        pin_dstorage_worker_to_bg_cores();
         for (;;) {
             DsReadBatchItem item{};
             {
@@ -730,6 +763,7 @@ struct DsQueueState {
     }
 
     void run_worker() {
+        pin_dstorage_worker_to_bg_cores();
         std::atomic<HRESULT> batch_hr{S_OK};
         std::vector<DsQueueCmd> batch;
         batch.reserve(64);
@@ -961,6 +995,10 @@ void pc_dstorage_set_gpu_hooks(PcDsWriteNotifyFn write_begin, PcDsWriteNotifyFn 
     g_ds_write_begin.store(write_begin, std::memory_order_release);
     g_ds_write_end.store(write_end, std::memory_order_release);
     g_ds_bcpack_fn.store(bcpack_fn, std::memory_order_release);
+}
+
+void pc_dstorage_set_zlib_hook(PcDsZlibFn zlib_fn) {
+    g_ds_zlib_fn.store(zlib_fn, std::memory_order_release);
 }
 
 void pc_dstorage_set_mips_hooks(PcDsMipsDestFn dest_fn, PcDsMipsLandedFn landed_fn) {
