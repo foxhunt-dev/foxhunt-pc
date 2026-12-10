@@ -8,7 +8,9 @@ mod config;
 mod fox_logo;
 mod hero_wgpu;
 mod precompile;
+mod saves;
 mod theme;
+mod updater;
 mod views;
 
 use std::os::windows::process::CommandExt;
@@ -210,6 +212,11 @@ pub struct YellowstoneApp {
     pub gpu_info: Arc<Mutex<Option<Result<GpuInfo, String>>>>,
     pub nv_heap: Arc<Mutex<NvHeapState>>,
     pub patch_state: Arc<Mutex<PatchState>>,
+    pub update_state: Arc<Mutex<updater::UpdateState>>,
+    pub staged_launcher_exe: Arc<Mutex<Option<PathBuf>>>,
+    pub local_save_summary: (usize, Vec<String>, u64),
+    pub detected_saves: Vec<saves::DiscoveredSaveSource>,
+    pub save_status: Option<(String, Color32)>,
     pub precompile: Option<Arc<PrecompileHandle>>,
     pub cached_shader_count: usize,
     pub last_cache_refresh: Instant,
@@ -283,6 +290,7 @@ impl YellowstoneApp {
             })
             .ok();
 
+        let local_save_summary = saves::local_saves_summary(&runtime_dir);
         let screenshot_path = std::env::var("YS_LAUNCHER_SCREENSHOT").ok();
 
         let mut app = Self {
@@ -293,6 +301,11 @@ impl YellowstoneApp {
             gpu_info,
             nv_heap,
             patch_state: Arc::new(Mutex::new(PatchState::Idle)),
+            update_state: Arc::new(Mutex::new(updater::UpdateState::Idle)),
+            staged_launcher_exe: Arc::new(Mutex::new(None)),
+            local_save_summary,
+            detected_saves: Vec::new(),
+            save_status: None,
             precompile: None,
             cached_shader_count,
             last_cache_refresh: Instant::now(),
@@ -521,6 +534,162 @@ impl YellowstoneApp {
             let _ = child.kill();
             let _ = child.wait();
             self.set_toast("Game process terminated.", theme::STATUS_WARN);
+        }
+    }
+
+    pub fn check_for_updates(&mut self) {
+        {
+            let mut st = self.update_state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*st, updater::UpdateState::Checking | updater::UpdateState::Updating(_)) {
+                return;
+            }
+            *st = updater::UpdateState::Checking;
+        }
+        let state = Arc::clone(&self.update_state);
+        let prefer_3090 = self.runtime_dir.join("README_RTX3090.txt").is_file();
+        std::thread::Builder::new()
+            .name("yellowstone-update-check".into())
+            .spawn(move || {
+                let next = match updater::check_latest_release(prefer_3090) {
+                    Ok(info) if info.is_newer => updater::UpdateState::Available(info),
+                    Ok(info) => updater::UpdateState::UpToDate { latest_tag: info.tag },
+                    Err(e) => updater::UpdateState::Failed(e),
+                };
+                *state.lock().unwrap_or_else(|e| e.into_inner()) = next;
+            })
+            .ok();
+    }
+
+    pub fn apply_available_update(&mut self, info: updater::ReleaseInfo) {
+        if self.is_game_running() {
+            self.set_toast(
+                "Close the running game first before installing an update.",
+                theme::STATUS_WARN,
+            );
+            return;
+        }
+        {
+            let mut st = self.update_state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*st, updater::UpdateState::Updating(_)) {
+                return;
+            }
+            *st = updater::UpdateState::Updating(format!("Preparing {}...", info.tag));
+        }
+        let state = Arc::clone(&self.update_state);
+        let staged_slot = Arc::clone(&self.staged_launcher_exe);
+        let rt = self.runtime_dir.clone();
+        std::thread::Builder::new()
+            .name("yellowstone-updater".into())
+            .spawn(move || {
+                let st_progress = Arc::clone(&state);
+                let res = updater::download_and_apply_update(&rt, &info, |msg| {
+                    *st_progress.lock().unwrap_or_else(|e| e.into_inner()) =
+                        updater::UpdateState::Updating(msg.to_owned());
+                });
+                match res {
+                    Ok(Some(staged_exe)) => {
+                        *staged_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(staged_exe);
+                        *state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            updater::UpdateState::ReadyToRestart(info.tag);
+                    }
+                    Ok(None) => {
+                        *state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            updater::UpdateState::UpToDate { latest_tag: info.tag };
+                    }
+                    Err(e) => {
+                        *state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            updater::UpdateState::Failed(e);
+                    }
+                }
+            })
+            .ok();
+    }
+
+    pub fn restart_into_updated_launcher(&mut self, ctx: &egui::Context) {
+        let staged = self
+            .staged_launcher_exe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(staged_exe) = staged {
+            match updater::spawn_launcher_self_swap(&self.runtime_dir, &staged_exe) {
+                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Err(e) => self.set_toast(e, theme::STATUS_ERR),
+            }
+        }
+    }
+
+    pub fn refresh_saves(&mut self) {
+        self.local_save_summary = saves::local_saves_summary(&self.runtime_dir);
+    }
+
+    pub fn scan_external_saves(&mut self) {
+        self.detected_saves = saves::auto_detect_sources(&self.runtime_dir);
+        let msg = if self.detected_saves.is_empty() {
+            "No external Foxhunt/LARP/Yellowstone saves auto-detected — use IMPORT FROM FOLDER...".to_owned()
+        } else {
+            format!(
+                "Found {} external save source(s) ready to migrate.",
+                self.detected_saves.len()
+            )
+        };
+        let col = if self.detected_saves.is_empty() {
+            theme::TEXT_MUTED
+        } else {
+            theme::STATUS_OK
+        };
+        self.save_status = Some((msg, col));
+    }
+
+    pub fn migrate_saves_from(&mut self, source: &Path) {
+        if self.is_game_running() {
+            self.save_status = Some((
+                "Close the running game first before migrating saves.".to_owned(),
+                theme::STATUS_WARN,
+            ));
+            return;
+        }
+        match saves::migrate_from_folder(source, &self.runtime_dir) {
+            Ok(rep) => {
+                self.refresh_saves();
+                let backup_note = if rep.backup_dir.is_some() {
+                    " (previous saves backed up)"
+                } else {
+                    ""
+                };
+                let msg = format!(
+                    "Migrated {} container(s) / {} file(s) ({:.1} KB) from {}{backup_note}.",
+                    rep.containers_imported,
+                    rep.blobs_imported,
+                    rep.bytes_copied as f64 / 1024.0,
+                    rep.format.label()
+                );
+                self.save_status = Some((msg.clone(), theme::STATUS_OK));
+                self.set_toast(msg, theme::STATUS_OK);
+            }
+            Err(e) => {
+                self.save_status = Some((e.clone(), theme::STATUS_ERR));
+                self.set_toast(e, theme::STATUS_ERR);
+            }
+        }
+    }
+
+    pub fn backup_saves_now(&mut self) {
+        match saves::backup_local_saves(&self.runtime_dir, "manual") {
+            Ok(Some(dir)) => {
+                let msg = format!("Saves backed up to {}", dir.display());
+                self.save_status = Some((msg.clone(), theme::STATUS_OK));
+                self.set_toast("Local saves backed up.", theme::STATUS_OK);
+            }
+            Ok(None) => {
+                self.save_status = Some((
+                    "No local saves in pc_storage\\saves to back up yet.".to_owned(),
+                    theme::TEXT_MUTED,
+                ));
+            }
+            Err(e) => {
+                self.save_status = Some((e, theme::STATUS_ERR));
+            }
         }
     }
 
@@ -782,7 +951,7 @@ impl eframe::App for YellowstoneApp {
                     ui.label(theme::small_mono("● YELLOWSTONE NATIVE PC", theme::ACCENT));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(theme::small_mono(
-                            format!("v0.2.0 · {}", self.adapter_info),
+                            format!("{} · {}", updater::APP_VERSION, self.adapter_info),
                             theme::TEXT_FOOTER,
                         ));
                     });

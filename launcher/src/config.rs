@@ -330,6 +330,8 @@ pub struct LauncherConfig {
     pub vram_cap_mb: u32,
     pub vsync: bool,
     pub hud_enabled: bool,
+    #[serde(default)]
+    pub skip_intro: bool,
     #[serde(default = "default_true")]
     pub mods_enabled: bool,
     pub frame_gen: bool,
@@ -365,6 +367,7 @@ impl Default for LauncherConfig {
             vram_cap_mb: 0,
             vsync: false,
             hud_enabled: true,
+            skip_intro: false,
             mods_enabled: true,
             frame_gen: false,
             fg_multiplier: 2,
@@ -389,8 +392,8 @@ impl LauncherConfig {
                 self.graphics_profile = GraphicsProfile::Ultra;
                 self.upscaler_backend = UpscalerBackend::Auto;
                 self.upscaler = UpscalerMode::Quality;
-                self.dlss_preset = DlssPreset::M;
-                self.sharpness = 0.20;
+                self.dlss_preset = DlssPreset::K;
+                self.sharpness = 0.05;
                 self.fps_cap = 120;
                 self.vram_cap_mb = 0;
                 self.vsync = false;
@@ -571,6 +574,7 @@ impl LauncherConfig {
             .env("FOXHUNT_SHARPENING", format!("{:.2}", self.sharpness.clamp(0.0, 1.0)))
             .env("FOXHUNT_DISPLAY_MODE", self.display_mode.env_val())
             .env("FOXHUNT_HUD", if self.hud_enabled { "1" } else { "0" })
+            .env("FOXHUNT_SKIP_INTRO", if self.skip_intro { "1" } else { "0" })
             .env("YS_NO_MODS", if self.mods_enabled { "0" } else { "1" })
             .env("FOXHUNT_DLSS_FG", fg_count.to_string())
             .env("FOXHUNT_FG_BACKEND", self.fg_backend.env_val())

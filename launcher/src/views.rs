@@ -21,6 +21,7 @@ use crate::fox_logo;
 use crate::hero_wgpu::WgpuBackdropCallback;
 use crate::precompile::Phase;
 use crate::theme;
+use crate::updater::{APP_VERSION, UpdateState};
 use crate::{GpuVendor, NvHeapState, PatchState, YellowstoneApp};
 
 const RESOLUTIONS: &[(u32, u32, &str)] = &[
@@ -244,7 +245,64 @@ pub fn render_overview(
             if theme::label_button(ui, "GRAPHICS").clicked() {
                 *goto_page = Some(Page::Graphics);
             }
+            if theme::label_button(ui, "CHECK FOR UPDATES").clicked() {
+                app.check_for_updates();
+            }
         });
+
+        // Manual Update Banner (only shown after user clicks CHECK FOR UPDATES)
+        let ustate = app.update_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match ustate {
+            UpdateState::Idle => {}
+            UpdateState::Checking => {
+                ui.add_space(8.0);
+                ui.label(theme::small_mono("Checking GitHub releases (foxhunt-dev/foxhunt-pc)...", theme::ACCENT));
+            }
+            UpdateState::UpToDate { latest_tag } => {
+                ui.add_space(8.0);
+                ui.label(theme::small_mono(
+                    format!("Up to date ({APP_VERSION} · latest {latest_tag})"),
+                    theme::STATUS_OK,
+                ));
+            }
+            UpdateState::Available(info) => {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::small_mono(
+                        format!(
+                            "Update available: {} (current {APP_VERSION}, {:.1} MB)",
+                            info.tag, info.asset_size_mb
+                        ),
+                        theme::ACCENT,
+                    ));
+                    ui.add_space(8.0);
+                    if theme::primary_button(ui, "UPDATE NOW (KEEPS SAVES & BINARY)").clicked() {
+                        app.apply_available_update(info.clone());
+                    }
+                });
+            }
+            UpdateState::Updating(msg) => {
+                ui.add_space(8.0);
+                ui.label(theme::small_mono(msg, theme::ACCENT));
+            }
+            UpdateState::ReadyToRestart(tag) => {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::small_mono(
+                        format!("Runtime updated to {tag}! Restart launcher to finish."),
+                        theme::STATUS_OK,
+                    ));
+                    ui.add_space(8.0);
+                    if theme::primary_button(ui, "RESTART LAUNCHER").clicked() {
+                        app.restart_into_updated_launcher(ui.ctx());
+                    }
+                });
+            }
+            UpdateState::Failed(err) => {
+                ui.add_space(8.0);
+                ui.label(theme::small_mono(err, theme::STATUS_ERR));
+            }
+        }
 
         ui.add_space(12.0);
         if let Some((msg, col, at)) = &app.toast
@@ -598,9 +656,12 @@ pub fn render_graphics(ui: &mut Ui, app: &mut YellowstoneApp) {
                 });
         });
 
-        setting_row(ui, "VSync, HUD & Mods", "F3 toggles HUD; mods\\*.dll and *.asi integrate directly into GTA VI's Pause Menu", |ui| {
-            ui.horizontal(|ui| {
+        setting_row(ui, "VSync, HUD, Intro & Mods", "F3 toggles HUD; Skip Intro jumps straight past boot splash; mods\\*.dll load into Pause Menu", |ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.checkbox(&mut app.cfg.hud_enabled, "Telemetry HUD (F3)").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut app.cfg.skip_intro, "Skip Intro").changed() {
                     changed = true;
                 }
                 if ui.checkbox(&mut app.cfg.vsync, "VSync").changed() {
@@ -869,6 +930,155 @@ pub fn render_game_files(ui: &mut Ui, app: &mut YellowstoneApp) {
                 ui.label(theme::small_mono(err, theme::STATUS_ERR));
             }
             _ => {}
+        }
+    });
+
+    ui.add_space(16.0);
+
+    // Manual Runtime Updater (never auto-updates; keeps game_pc_native.exe, saves & shaders)
+    theme::panel_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::small_mono(
+            format!("RUNTIME UPDATES (MANUAL · CURRENT {APP_VERSION})"),
+            theme::ACCENT,
+        ));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Updates yellowstone_pc.dll, launcher, mods, and shader-replace in-place without rebuilding game_pc_native.exe or touching your saves, settings, or shader cache.")
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.add_space(10.0);
+
+        let ustate = app.update_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        ui.horizontal_wrapped(|ui| {
+            let busy = matches!(ustate, UpdateState::Checking | UpdateState::Updating(_));
+            if !busy && theme::label_button(ui, "CHECK FOR UPDATES").clicked() {
+                app.check_for_updates();
+            }
+            match &ustate {
+                UpdateState::Idle => {}
+                UpdateState::Checking => {
+                    ui.label(theme::small_mono("Checking GitHub releases...", theme::ACCENT));
+                }
+                UpdateState::UpToDate { latest_tag } => {
+                    ui.label(theme::small_mono(
+                        format!("● Up to date (latest {latest_tag})"),
+                        theme::STATUS_OK,
+                    ));
+                }
+                UpdateState::Available(info) => {
+                    ui.label(theme::small_mono(
+                        format!("● {} ready ({} · {:.1} MB)", info.tag, info.asset_name, info.asset_size_mb),
+                        theme::ACCENT,
+                    ));
+                    if theme::primary_button(ui, "UPDATE NOW (KEEPS SAVES & BINARY)").clicked() {
+                        app.apply_available_update(info.clone());
+                    }
+                    if theme::label_button(ui, "RELEASE NOTES").clicked() {
+                        let _ = std::process::Command::new("explorer.exe").arg(&info.html_url).spawn();
+                    }
+                }
+                UpdateState::Updating(msg) => {
+                    ui.label(theme::small_mono(msg, theme::ACCENT));
+                }
+                UpdateState::ReadyToRestart(tag) => {
+                    ui.label(theme::small_mono(
+                        format!("● Updated to {tag} — restart launcher to finish swap"),
+                        theme::STATUS_OK,
+                    ));
+                    if theme::primary_button(ui, "RESTART LAUNCHER").clicked() {
+                        app.restart_into_updated_launcher(ui.ctx());
+                    }
+                }
+                UpdateState::Failed(err) => {
+                    ui.label(theme::small_mono(err, theme::STATUS_ERR));
+                }
+            }
+        });
+    });
+
+    ui.add_space(16.0);
+
+    // Save Migrator & Backup Utility (Foxhunt / LARP / VIctory / Yellowstone)
+    theme::panel_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::small_mono(
+            "SAVE MIGRATOR & BACKUPS (FOXHUNT / LARP / YELLOWSTONE)",
+            theme::ACCENT,
+        ));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Import saves from Foxhunt/LARP (v<N>/manifest) or another Yellowstone folder into pc_storage\\saves. Existing saves are automatically backed up first.")
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.add_space(8.0);
+
+        let (cnt, ref names, bytes) = app.local_save_summary;
+        let local_summary = if cnt == 0 {
+            "Current pc_storage\\saves: empty (no save containers yet)".to_owned()
+        } else {
+            format!(
+                "Current pc_storage\\saves: {cnt} container(s) ({:.1} KB) — {}",
+                bytes as f64 / 1024.0,
+                names.join(", ")
+            )
+        };
+        ui.label(theme::small_mono(
+            local_summary,
+            if cnt > 0 { theme::STATUS_OK } else { theme::TEXT_MUTED },
+        ));
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if theme::primary_button(ui, "IMPORT FROM FOLDER...").clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                app.migrate_saves_from(&dir);
+            }
+            if theme::label_button(ui, "AUTO-DETECT SAVES").clicked() {
+                app.scan_external_saves();
+            }
+            if theme::label_button(ui, "BACKUP SAVES").clicked() {
+                app.backup_saves_now();
+            }
+            if theme::label_button(ui, "OPEN SAVES FOLDER").clicked() {
+                let saves_dir = app.runtime_dir.join("pc_storage").join("saves");
+                let _ = std::fs::create_dir_all(&saves_dir);
+                let _ = std::process::Command::new("explorer.exe").arg(&saves_dir).spawn();
+            }
+        });
+
+        if let Some((msg, col)) = &app.save_status {
+            ui.add_space(8.0);
+            ui.label(theme::small_mono(msg.as_str(), *col));
+        }
+
+        if !app.detected_saves.is_empty() {
+            ui.add_space(10.0);
+            let mut migrate_pick: Option<std::path::PathBuf> = None;
+            for src in &app.detected_saves {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::small_mono(
+                        format!(
+                            "[{}] {} container(s) ({:.1} KB) · {}",
+                            src.format.label(),
+                            src.containers.len(),
+                            src.total_bytes as f64 / 1024.0,
+                            src.path.display()
+                        ),
+                        theme::TEXT_PRIMARY,
+                    ));
+                    if theme::label_button(ui, "MIGRATE").clicked() {
+                        migrate_pick = Some(src.path.clone());
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            if let Some(p) = migrate_pick {
+                app.migrate_saves_from(&p);
+            }
         }
     });
 
