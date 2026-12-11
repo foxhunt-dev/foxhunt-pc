@@ -79,6 +79,50 @@ fn detect_vendor_from_name(name: &str) -> GpuVendor {
     }
 }
 
+/// Picks a VRAM-safe first-run preset for the user's detected GPU so 8–10 GB cards
+/// (RTX 3070 / 3070 Ti / 4060 / RX 7600) never default to 1440p Series X Ultra.
+fn recommended_preset_for_gpu(vendor: GpuVendor, name: &str, vram_mb: u64) -> GpuPreset {
+    if vram_mb > 0 && vram_mb <= 10_752 {
+        return GpuPreset::LowVram8Gb;
+    }
+    match vendor {
+        GpuVendor::Amd => {
+            if vram_mb > 0 && vram_mb <= 18_432 {
+                GpuPreset::AmdRx7800
+            } else {
+                GpuPreset::AmdRx7900
+            }
+        }
+        GpuVendor::Nvidia => {
+            if vram_mb > 0 && vram_mb <= 14_336 {
+                GpuPreset::HighFps
+            } else if name.to_ascii_lowercase().contains("3090") {
+                GpuPreset::Rtx3090
+            } else {
+                GpuPreset::Rtx5090
+            }
+        }
+        GpuVendor::Other => GpuPreset::HighFps,
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    #[test]
+    fn selects_vram_safe_preset_for_8gb_12gb_16gb_24gb_gpus() {
+        assert_eq!(recommended_preset_for_gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 3070 Ti", 8032), GpuPreset::LowVram8Gb);
+        assert_eq!(recommended_preset_for_gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 3080", 10078), GpuPreset::LowVram8Gb);
+        assert_eq!(recommended_preset_for_gpu(GpuVendor::Amd, "AMD Radeon RX 7600", 8176), GpuPreset::LowVram8Gb);
+        assert_eq!(recommended_preset_for_gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4070", 12012), GpuPreset::HighFps);
+        assert_eq!(recommended_preset_for_gpu(GpuVendor::Amd, "AMD Radeon RX 9070 XT", 16304), GpuPreset::AmdRx7800);
+        assert_eq!(recommended_preset_for_gpu(GpuVendor::Amd, "AMD Radeon RX 7900 XTX", 24560), GpuPreset::AmdRx7900);
+        assert_eq!(recommended_preset_for_gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 3090", 24576), GpuPreset::Rtx3090);
+        assert_eq!(recommended_preset_for_gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 5090", 32607), GpuPreset::Rtx5090);
+    }
+}
+
 fn probe_and_auto_apply_nv_heap() -> NvHeapState {
     match nvprofile::query_status(NV_DEFAULT_EXE) {
         NvProfileStatus::NoNvidiaDriver => NvHeapState::NotNvidia,
@@ -228,7 +272,7 @@ pub struct YellowstoneApp {
     pub target_format: wgpu::TextureFormat,
     pub adapter_info: String,
     sharp_corners_applied: bool,
-    first_run_amd_preset_pending: bool,
+    first_run_preset_pending: bool,
     screenshot_path: Option<String>,
     screenshot_frame: u32,
 }
@@ -318,7 +362,7 @@ impl YellowstoneApp {
             target_format,
             adapter_info,
             sharp_corners_applied: false,
-            first_run_amd_preset_pending: !loaded_from_disk && wgpu_vendor == GpuVendor::Amd,
+            first_run_preset_pending: !loaded_from_disk,
             screenshot_path,
             screenshot_frame: 0,
         };
@@ -891,19 +935,21 @@ impl eframe::App for YellowstoneApp {
             enforce_sharp_win32_window();
             self.sharp_corners_applied = true;
         }
-        if self.first_run_amd_preset_pending {
-            let vram_opt = {
+        if self.first_run_preset_pending {
+            let probed = {
                 let g = self.gpu_info.lock().unwrap_or_else(|e| e.into_inner());
-                g.as_ref().map(|r| r.as_ref().ok().map(|info| info.vram_mb))
+                g.as_ref().map(|r| r.as_ref().ok().map(|info| (info.name.clone(), info.vram_mb)))
             };
-            if let Some(maybe_vram) = vram_opt {
-                self.first_run_amd_preset_pending = false;
-                if let Some(vram_mb) = maybe_vram
+            if let Some(maybe_gpu) = probed {
+                self.first_run_preset_pending = false;
+                if let Some((name, vram_mb)) = maybe_gpu
                     && vram_mb > 0
-                    && vram_mb <= 18_432
-                    && self.cfg.preset == GpuPreset::AmdRx7900
                 {
-                    self.cfg.apply_preset(GpuPreset::AmdRx7800);
+                    let vendor = detect_vendor_from_name(&name);
+                    let recommended = recommended_preset_for_gpu(vendor, &name, vram_mb);
+                    if self.cfg.preset != recommended && self.cfg.preset != GpuPreset::Custom {
+                        self.cfg.apply_preset(recommended);
+                    }
                 }
             }
         }

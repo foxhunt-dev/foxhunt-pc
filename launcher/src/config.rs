@@ -11,16 +11,18 @@ pub enum GpuPreset {
     AmdRx7900,
     AmdRx7800,
     HighFps,
+    LowVram8Gb,
     Custom,
 }
 
 impl GpuPreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Rtx5090,
         Self::Rtx3090,
         Self::AmdRx7900,
         Self::AmdRx7800,
         Self::HighFps,
+        Self::LowVram8Gb,
         Self::Custom,
     ];
 
@@ -30,18 +32,20 @@ impl GpuPreset {
             Self::Rtx3090 => "RTX 3090 (24 GB)",
             Self::AmdRx7900 => "AMD RX 7900 / 9070 XT",
             Self::AmdRx7800 => "AMD RX 7800 / 6800 XT",
-            Self::HighFps => "1080p High-FPS",
+            Self::HighFps => "1080p High-FPS (12 GB)",
+            Self::LowVram8Gb => "8–10 GB GPU (3070 / 4060)",
             Self::Custom => "Custom",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Rtx5090 => "1440p · Series X Ultra · DLSS 4 Quality (Preset M) · 20% Sharpen",
+            Self::Rtx5090 => "1440p · Series X Ultra · DLSS 4 Quality (Preset K) · 5% Sharpen",
             Self::Rtx3090 => "1440p · Series X Ultra · DLSS 4 Quality (Preset K) · 20 GB VRAM Cap",
             Self::AmdRx7900 => "1440p · Series X Ultra · AMD FSR 3.1/4 Quality · 20% Sharpen",
-            Self::AmdRx7800 => "1440p · Series X High · AMD FSR 3.1 Quality · 14 GB VRAM Cap",
+            Self::AmdRx7800 => "1440p · Series X High · AMD FSR 3.1/4 Quality · 12 GB VRAM Cap",
             Self::HighFps => "1080p · Series S High · Auto DLSS/FSR Quality · Lean VRAM",
+            Self::LowVram8Gb => "1080p · Series S Medium (-2 Mip) · Auto DLSS/FSR Balanced · 6 GB VRAM Cap",
             Self::Custom => "Custom resolution, upscaler, sharpening, fidelity & limits",
         }
     }
@@ -458,10 +462,27 @@ impl LauncherConfig {
                 self.graphics_profile = GraphicsProfile::High;
                 self.upscaler_backend = UpscalerBackend::Auto;
                 self.upscaler = UpscalerMode::Quality;
-                self.dlss_preset = DlssPreset::E;
-                self.sharpness = 0.20;
+                self.dlss_preset = DlssPreset::K;
+                self.sharpness = 0.10;
                 self.fps_cap = 120;
-                self.vram_cap_mb = 0;
+                self.vram_cap_mb = 9216;
+                self.vsync = false;
+                self.frame_gen = false;
+                self.fg_backend = FgBackend::Auto;
+                self.reflex = ReflexMode::Off;
+            }
+            GpuPreset::LowVram8Gb => {
+                self.width = 1920;
+                self.height = 1080;
+                self.display_mode = DisplayMode::Borderless;
+                self.console_mode = ConsoleMode::SeriesS;
+                self.graphics_profile = GraphicsProfile::Medium;
+                self.upscaler_backend = UpscalerBackend::Auto;
+                self.upscaler = UpscalerMode::Balanced;
+                self.dlss_preset = DlssPreset::K;
+                self.sharpness = 0.10;
+                self.fps_cap = 120;
+                self.vram_cap_mb = 6144;
                 self.vsync = false;
                 self.frame_gen = false;
                 self.fg_backend = FgBackend::Auto;

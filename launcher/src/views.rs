@@ -422,6 +422,7 @@ pub fn render_overview(
                 GpuPreset::AmdRx7900,
                 GpuPreset::AmdRx7800,
                 GpuPreset::HighFps,
+                GpuPreset::LowVram8Gb,
             ] {
                 let active = app.cfg.preset == preset;
                 let btn = egui::Button::new(
