@@ -135,8 +135,12 @@ fn read_foxhunt_container(dir: &Path) -> Option<(String, Vec<(String, PathBuf)>)
         .collect();
     versions.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     for (_, vdir) in versions {
-        let bytes = std::fs::read(vdir.join("manifest")).ok()?;
-        let (cname, blob_names) = parse_foxhunt_manifest(&bytes)?;
+        let Ok(bytes) = std::fs::read(vdir.join("manifest")) else {
+            continue;
+        };
+        let Some((cname, blob_names)) = parse_foxhunt_manifest(&bytes) else {
+            continue;
+        };
         let mut blobs = Vec::with_capacity(blob_names.len());
         let mut complete = true;
         for (idx, bname) in blob_names.into_iter().enumerate() {
@@ -154,9 +158,25 @@ fn read_foxhunt_container(dir: &Path) -> Option<(String, Vec<(String, PathBuf)>)
     None
 }
 
-fn is_plain_save_blob(file_name: &str) -> bool {
+fn is_ignored_non_save_file(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".tmp") || lower.ends_with(".bak") || lower == "desktop.ini" || lower == "thumbs.db" {
+    if lower.is_empty()
+        || lower == "manifest"
+        || lower == "desktop.ini"
+        || lower == "thumbs.db"
+        || lower.starts_with('.')
+        || lower.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("tmp" | "bak" | "json" | "txt" | "log" | "ini" | "xml" | "db" | "zip" | "png" | "jpg" | "bmp")
+    )
+}
+
+fn is_plain_save_blob(file_name: &str) -> bool {
+    if is_ignored_non_save_file(file_name) {
         return false;
     }
     let decoded = decode_save_name(file_name).to_ascii_lowercase();
@@ -166,6 +186,22 @@ fn is_plain_save_blob(file_name: &str) -> bool {
         || decoded.contains("profile")
         || decoded.contains("sgta")
         || decoded.contains("settings")
+}
+
+fn has_rage_save_magic(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    use std::io::Read as _;
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    if n < 4 {
+        return false;
+    }
+    // `Save Game Data` starts with `ASAV`; `Save Game Header` starts with version u32 == 6 (296 bytes).
+    &head[..4] == b"ASAV" || (&head[..4] == &[6, 0, 0, 0] && std::fs::metadata(path).is_ok_and(|m| m.len() >= 64))
 }
 
 fn is_known_container_name(dir_name: &str) -> bool {
@@ -189,10 +225,10 @@ fn read_plain_container(dir: &Path) -> Option<(String, Vec<(String, PathBuf)>)> 
             continue;
         }
         let fname = entry.file_name().to_string_lossy().into_owned();
-        if fname.to_ascii_lowercase().ends_with(".tmp") {
+        if is_ignored_non_save_file(&fname) {
             continue;
         }
-        if known_dir || is_plain_save_blob(&fname) {
+        if is_plain_save_blob(&fname) || (known_dir && has_rage_save_magic(&path)) {
             blobs.push((decode_save_name(&fname), path));
         }
     }
@@ -422,6 +458,20 @@ pub fn migrate_from_folder(source_dir: &Path, runtime_dir: &Path) -> Result<Migr
     };
 
     let backup_dir = backup_local_saves(runtime_dir, "before_migrate")?;
+    // Clear stale local containers AFTER backing up so prior autosaves/profiles
+    // never collide with the newly imported save set.
+    if saves_dst.is_dir()
+        && let Ok(rd) = std::fs::read_dir(&saves_dst)
+    {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
     std::fs::create_dir_all(&saves_dst)
         .map_err(|e| format!("Failed to create {}: {e}", saves_dst.display()))?;
 
@@ -489,6 +539,28 @@ mod tests {
         let out_c = dst_rt.join("pc_storage").join("saves").join("SARC0000");
         assert_eq!(std::fs::read(out_c.join("Save%20Game%20Header")).unwrap(), b"HDR_BYTES");
         assert_eq!(std::fs::read(out_c.join("Save%20Game%20Data")).unwrap(), b"SAVE_PAYLOAD_1234");
+
+        // Verify broken newest v4 falls back to valid v3, stale local SARC0015 is cleared,
+        // and non-save junk files in plain folders are ignored.
+        std::fs::create_dir_all(root.join("src_foxhunt").join("SARC0000_abcd").join("v4")).unwrap();
+        let stale = dst_rt.join("pc_storage").join("saves").join("SARC0015");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("Save%20Game%20Data"), b"OLD_STALE").unwrap();
+        let rep2 = migrate_from_folder(&root.join("src_foxhunt"), &dst_rt).unwrap();
+        assert_eq!(rep2.containers_imported, 1);
+        assert!(rep2.backup_dir.is_some());
+        assert!(!stale.exists());
+
+        let plain_src = root.join("src_plain").join("Player");
+        std::fs::create_dir_all(&plain_src).unwrap();
+        std::fs::write(plain_src.join("Save Game Data"), b"ASAV_PLAIN").unwrap();
+        std::fs::write(plain_src.join("meta.json"), b"{}").unwrap();
+        std::fs::write(plain_src.join("0"), b"junk").unwrap();
+        let rep3 = migrate_from_folder(&root.join("src_plain"), &dst_rt).unwrap();
+        assert_eq!(rep3.blobs_imported, 1);
+        assert!(!dst_rt.join("pc_storage").join("saves").join("Player").join("meta.json").exists());
+        assert!(!dst_rt.join("pc_storage").join("saves").join("Player").join("0").exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

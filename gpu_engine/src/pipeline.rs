@@ -139,6 +139,9 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Translated via selective AMD Wave32 fallback (not stored in the Wave64 disk cache),
+    /// so its DXIL stays pinned in RAM across [`trim_idle_dxil`].
+    wave32_fallback: bool,
 }
 
 impl Translated {
@@ -198,6 +201,7 @@ pub(crate) fn trim_idle_dxil() {
             }
             if let Some(Some(t)) = shader.translated.get()
                 && !t.replaced
+                && !t.wave32_fallback
                 && let Ok(mut guard) = t.dxil.try_lock()
                 && let Some(bytes) = guard.take()
             {
@@ -206,6 +210,7 @@ pub(crate) fn trim_idle_dxil() {
             }
             if let Some(Some(t)) = shader.quad.get()
                 && !t.replaced
+                && !t.wave32_fallback
                 && let Ok(mut guard) = t.dxil.try_lock()
                 && let Some(bytes) = guard.take()
             {
@@ -505,6 +510,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        wave32_fallback: false,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -529,6 +535,18 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs))
 }
 
+/// Coordinates concurrent normal translations (shared read lock) with the rare
+/// selective AMD Wave32 fallback (exclusive write lock) on dual-width adapters
+/// so temporary `set_host_max_wave(32)` never affects another worker thread.
+static WAVE_TRANSLATE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+struct RestoreWaveGuard(u32);
+impl Drop for RestoreWaveGuard {
+    fn drop(&mut self) {
+        foxhunt_shader::emit::set_host_max_wave(self.0);
+    }
+}
+
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`foxhunt_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
@@ -540,12 +558,44 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => foxhunt_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let primary = {
+        let _rd = WAVE_TRANSLATE_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        if quad_masked {
+            crate::shader_cache::host_shader_quad_masked(container)
+        } else {
+            crate::shader_cache::host_shader(container)
+        }
     };
-    Ok(native_half(host, programs))
+    match primary {
+        Ok(host) => Ok(native_half(host, programs)),
+        Err(primary_err) if crate::host::is_dual_wave_adapter() => {
+            let orig_wave = crate::host::host_target_wave();
+            let fallback = {
+                let _wr = WAVE_TRANSLATE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+                let _restore = RestoreWaveGuard(orig_wave);
+                foxhunt_shader::emit::set_host_max_wave(32);
+                if quad_masked {
+                    foxhunt_shader::emit::translate_quad_masked(container)
+                } else {
+                    foxhunt_shader::emit::translate(container)
+                }
+            };
+            match fallback {
+                Ok(host) => {
+                    tracing::info!(
+                        quad_masked,
+                        primary_error = %primary_err,
+                        "shader: translated via selective AMD Wave32 fallback (keeping native Wave64 for all other shaders)"
+                    );
+                    let mut t = native_half(host, programs);
+                    t.wave32_fallback = true;
+                    Ok(t)
+                }
+                Err(_) => Err(primary_err),
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -577,6 +627,7 @@ fn native_half(host: foxhunt_shader::emit::HostShader, programs: Vec<foxhunt_sha
         stores_images,
         threads,
         replaced: false,
+        wave32_fallback: false,
     }
 }
 

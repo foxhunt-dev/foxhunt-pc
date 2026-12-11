@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -3110,7 +3111,19 @@ struct PcSaveContainerInfo {
 
 static std::mutex g_save_mtx;
 static std::unordered_map<std::string, std::unordered_map<std::string, std::vector<uint8_t>>> g_save_store;
+static std::unordered_map<std::string, int64_t> g_save_mtime;
 static bool g_save_disk_loaded = false;
+
+static int64_t file_mtime_unix(const std::filesystem::path& p) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) return 1700000000LL;
+    ULARGE_INTEGER ull{};
+    ull.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    ull.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    constexpr uint64_t kEpochDiff = 116444736000000000ULL;
+    if (ull.QuadPart <= kEpochDiff) return 1700000000LL;
+    return static_cast<int64_t>((ull.QuadPart - kEpochDiff) / 10000000ULL);
+}
 
 static std::string save_key(const std::string& container) {
     return container;
@@ -3170,7 +3183,9 @@ static void save_load_disk_locked(const std::wstring& root) {
     for (const auto& c_ent : std::filesystem::directory_iterator(root_p, ec)) {
         if (!c_ent.is_directory(ec)) continue;
         const std::string cname = save_decode_name(c_ent.path().filename().wstring());
-        auto& blobs = g_save_store[save_key(cname)];
+        const std::string ckey = save_key(cname);
+        auto& blobs = g_save_store[ckey];
+        int64_t newest = 0;
         for (const auto& b_ent : std::filesystem::directory_iterator(c_ent.path(), ec)) {
             if (!b_ent.is_regular_file(ec)) continue;
             const std::wstring fname = b_ent.path().filename().wstring();
@@ -3185,8 +3200,21 @@ static void save_load_disk_locked(const std::wstring& root) {
                 ifs.seekg(0, std::ios::beg);
                 ifs.read(reinterpret_cast<char*>(bytes.data()), sz);
             }
+            const int64_t mt = file_mtime_unix(b_ent.path());
+            if (mt > newest) newest = mt;
             blobs[bname] = std::move(bytes);
         }
+        g_save_mtime[ckey] = newest > 0 ? newest : 1700000000LL;
+    }
+    if (!g_save_store.empty()) {
+        std::string summary;
+        for (const auto& [cname, blobs] : g_save_store) {
+            if (!summary.empty()) summary += ", ";
+            size_t total = 0;
+            for (const auto& [_, data] : blobs) total += data.size();
+            summary += cname + "(" + std::to_string(blobs.size()) + " blobs, " + std::to_string(total) + " B)";
+        }
+        plat_logf("[SAVE] Loaded %zu container(s) from disk: %s", g_save_store.size(), summary.c_str());
     }
 }
 
@@ -3305,24 +3333,28 @@ HRESULT __stdcall save_container_info(const PlatObject*, void*, const char* name
     bool found = false;
     uint32_t blob_count = 0;
     uint64_t total = 0;
+    int64_t mtime = 1700000000LL;
     {
         std::lock_guard<std::mutex> lk(g_save_mtx);
-        auto it = g_save_store.find(save_key(name));
+        const std::string k = save_key(name);
+        auto it = g_save_store.find(k);
         if (it != g_save_store.end()) {
             found = true;
             blob_count = static_cast<uint32_t>(it->second.size());
             for (const auto& [_, data] : it->second) total += data.size();
+            auto mit = g_save_mtime.find(k);
+            if (mit != g_save_mtime.end()) mtime = mit->second;
         }
     }
     if (found) {
-        PcSaveContainerInfo info{name, name, blob_count, total, 1700000000LL, false};
+        PcSaveContainerInfo info{name, name, blob_count, total, mtime, false};
         cb(&info, ctx);
     }
     return S_OK;
 }
 HRESULT __stdcall save_enum_containers(const PlatObject*, void*, void* ctx, SaveContainerCb cb) {
     if (!cb) return E_INVALIDARG;
-    struct Snap { std::string name; uint32_t count; uint64_t total; };
+    struct Snap { std::string name; uint32_t count; uint64_t total; int64_t mtime; };
     std::vector<Snap> snaps;
     {
         std::lock_guard<std::mutex> lk(g_save_mtx);
@@ -3330,11 +3362,13 @@ HRESULT __stdcall save_enum_containers(const PlatObject*, void*, void* ctx, Save
         for (const auto& [cname, blobs] : g_save_store) {
             uint64_t total = 0;
             for (const auto& [_, data] : blobs) total += data.size();
-            snaps.push_back(Snap{cname, static_cast<uint32_t>(blobs.size()), total});
+            auto mit = g_save_mtime.find(cname);
+            const int64_t mt = (mit != g_save_mtime.end()) ? mit->second : 1700000000LL;
+            snaps.push_back(Snap{cname, static_cast<uint32_t>(blobs.size()), total, mt});
         }
     }
     for (const auto& s : snaps) {
-        PcSaveContainerInfo info{s.name.c_str(), s.name.c_str(), s.count, s.total, 1700000000LL, false};
+        PcSaveContainerInfo info{s.name.c_str(), s.name.c_str(), s.count, s.total, s.mtime, false};
         if (!cb(&info, ctx)) break;
     }
     return S_OK;
@@ -3539,9 +3573,11 @@ HRESULT __stdcall save_submit_async(const PlatObject*, void* uptr, PcAsyncBlock*
     if (auto* u = static_cast<PcSaveUpdate*>(uptr)) {
         {
             std::lock_guard<std::mutex> lk(g_save_mtx);
-            auto& cont = g_save_store[save_key(u->name)];
+            const std::string k = save_key(u->name);
+            auto& cont = g_save_store[k];
             for (const auto& d : u->deletes) cont.erase(d);
             for (const auto& [bn, bd] : u->writes) cont[bn] = bd;
+            g_save_mtime[k] = static_cast<int64_t>(std::time(nullptr));
         }
         for (const auto& d : u->deletes) save_delete_blob_disk(u->dir, u->name, d);
         for (const auto& [bn, bd] : u->writes) save_write_blob_disk(u->dir, u->name, bn, bd);

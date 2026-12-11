@@ -248,6 +248,9 @@ pub fn render_overview(
             if theme::label_button(ui, "CHECK FOR UPDATES").clicked() {
                 app.check_for_updates();
             }
+            if theme::label_button(ui, "EXPORT LOGS (.ZIP)").clicked() {
+                app.export_diagnostic_logs();
+            }
         });
 
         // Manual Update Banner (only shown after user clicks CHECK FOR UPDATES)
@@ -450,6 +453,10 @@ pub fn render_overview(
         ui.horizontal(|ui| {
             ui.label(theme::small_mono("RUNTIME TELEMETRY LOG", theme::TEXT_MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::label_button(ui, "EXPORT LOGS (.ZIP)").clicked() {
+                    app.export_diagnostic_logs();
+                }
+                ui.add_space(6.0);
                 if theme::label_button(ui, "REFRESH LOG").clicked() {
                     app.refresh_log_tail();
                 }

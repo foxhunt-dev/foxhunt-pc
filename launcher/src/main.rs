@@ -539,6 +539,108 @@ impl YellowstoneApp {
         }
     }
 
+    pub fn export_diagnostic_logs(&mut self) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let storage_dir = self.runtime_dir.join("pc_storage");
+        let _ = std::fs::create_dir_all(&storage_dir);
+        let stage_dir = storage_dir.join(format!("_logs_stage_{ts}"));
+        let zip_path = storage_dir.join(format!("yellowstone_logs_{ts}.zip"));
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        if let Err(e) = std::fs::create_dir_all(&stage_dir) {
+            self.set_toast(format!("Failed to stage logs: {e}"), theme::STATUS_ERR);
+            return;
+        }
+
+        let mut copied = 0usize;
+        let mut copy_if_exists = |src: PathBuf, dst_name: &str| {
+            if src.is_file() && std::fs::copy(&src, stage_dir.join(dst_name)).is_ok() {
+                copied += 1;
+            }
+        };
+
+        copy_if_exists(storage_dir.join("gpu_trace.log"), "gpu_trace.log");
+        if storage_dir.join("yellowstone_pc_boot.log").is_file() {
+            copy_if_exists(storage_dir.join("yellowstone_pc_boot.log"), "yellowstone_pc_boot.log");
+        } else {
+            copy_if_exists(self.runtime_dir.join("yellowstone_pc_boot.log"), "yellowstone_pc_boot.log");
+        }
+        copy_if_exists(self.runtime_dir.join("yellowstone_launcher.json"), "yellowstone_launcher.json");
+        copy_if_exists(self.runtime_dir.join("yellowstone_pc.ini"), "yellowstone_pc.ini");
+
+        // Write a concise system & save-layout summary (zero personal data or save contents).
+        let mut info = String::new();
+        info.push_str(&format!("Yellowstone Launcher: {}\n", updater::APP_VERSION));
+        info.push_str(&format!("Adapter: {}\n", self.adapter_info));
+        {
+            let g = self.gpu_info.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(Ok(gi)) = g.as_ref() {
+                info.push_str(&format!(
+                    "GPU Probe: {} | VRAM: {} MB | WaveMax: {} | ViewHeap: {}\n",
+                    gi.name, gi.vram_mb, gi.wave_max, gi.view_heap_size
+                ));
+            }
+        }
+        info.push_str(&format!("Cached Shaders: {}\n", self.cached_shader_count));
+        info.push_str("\nSaves Directory Layout (filenames & sizes only):\n");
+        let saves_dir = storage_dir.join("saves");
+        if let Ok(rd) = std::fs::read_dir(&saves_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let cname = entry.file_name().to_string_lossy().into_owned();
+                    info.push_str(&format!("  [container] {cname}\n"));
+                    if let Ok(brd) = std::fs::read_dir(&p) {
+                        for b in brd.flatten() {
+                            let sz = b.metadata().map(|m| m.len()).unwrap_or(0);
+                            info.push_str(&format!("    - {} ({} bytes)\n", b.file_name().to_string_lossy(), sz));
+                        }
+                    }
+                }
+            }
+        } else {
+            info.push_str("  (no pc_storage\\saves folder)\n");
+        }
+        let _ = std::fs::write(stage_dir.join("system_info.txt"), info);
+
+        let ps_stage = stage_dir.display().to_string().replace('\'', "''");
+        let ps_zip = zip_path.display().to_string().replace('\'', "''");
+        let status = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("Compress-Archive -Path '{ps_stage}\\*' -DestinationPath '{ps_zip}' -Force"),
+            ])
+            .status();
+        let _ = std::fs::remove_dir_all(&stage_dir);
+
+        match status {
+            Ok(s) if s.success() && zip_path.is_file() => {
+                let name = zip_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "yellowstone_logs.zip".to_owned());
+                self.set_toast(
+                    format!("Exported {copied} log/config files -> pc_storage\\{name}"),
+                    theme::STATUS_OK,
+                );
+                let _ = Command::new("explorer.exe")
+                    .arg(format!("/select,{}", zip_path.display()))
+                    .spawn();
+            }
+            _ => {
+                self.set_toast("Failed to create diagnostic log zip.".to_owned(), theme::STATUS_ERR);
+            }
+        }
+    }
+
     pub fn check_for_updates(&mut self) {
         {
             let mut st = self.update_state.lock().unwrap_or_else(|e| e.into_inner());

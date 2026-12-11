@@ -2618,20 +2618,24 @@ fn create() -> windows::core::Result<Host> {
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
-        // Target native Wave32 on GPUs with `min=32` (NVIDIA and AMD RDNA 2/3/4) so the
-        // full Wave32 translation fallback suite runs (fixing AMD underwater volumetrics
-        // `6871d6e4b3ac9a10`/`926c46bab3b86bd6` and f16 wave-sum compute shaders while
-        // running in RDNA's native 32-lane hardware SIMD width).
+        // Keep the adapter's native max wave width (32 on NVIDIA, 64 on AMD RDNA) so
+        // 99.9% of Xbox Wave64 compute shaders run at full native hardware speed without
+        // Wave32 emulation overhead; on dual-width AMD adapters (`min=32, max>32`),
+        // `pipeline.rs` selectively falls back to Wave32 ONLY for the 4 compute shaders
+        // that cannot translate at Wave64 (fixing underwater volumetrics + f16 wave sums
+        // without slowing down any other shader).
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
             let target = select_shader_wave(o1.WaveLaneCountMin, o1.WaveLaneCountMax);
+            record_host_wave_caps(o1.WaveLaneCountMin, o1.WaveLaneCountMax, target);
             tracing::info!(
                 min = o1.WaveLaneCountMin,
                 max = o1.WaveLaneCountMax,
                 target,
+                selective_wave32_fallback = is_dual_wave_adapter(),
                 "host device: wave lanes"
             );
             foxhunt_shader::emit::set_host_max_wave(target);
@@ -18617,15 +18621,32 @@ fn pump() {
     }
 }
 
-/// Selects the shader translation wave width for the host GPU.
-/// On NVIDIA (`min=32, max=32`) and AMD RDNA 2/3/4 (`min=32, max=64`), targeting
-/// native Wave32 (`32`) unlocks the complete Wave32 translation fallback path
-/// (eliminating AMD Wave64-only failures in `CS_TransmissionVolumetrics`,
-/// `CS_TransmissionVolumetricsSubmerged`, and `f16` wave-sum compute shaders).
-/// Set `FOXHUNT_AMD_WAVE64=1` to opt into Wave64 on dual-width adapters.
+static DUAL_WAVE_ADAPTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_TARGET_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
+
+pub(crate) fn record_host_wave_caps(min: u32, max: u32, target: u32) {
+    HOST_TARGET_WAVE.store(target.max(32), Ordering::Relaxed);
+    DUAL_WAVE_ADAPTER.store(min == 32 && target > 32 && max > 32, Ordering::Relaxed);
+}
+
+/// True on AMD RDNA dual-width adapters running native Wave64 (`min=32, max=64, target=64`),
+/// enabling per-shader selective Wave32 fallback strictly for shaders that fail Wave64 translation.
+pub(crate) fn is_dual_wave_adapter() -> bool {
+    DUAL_WAVE_ADAPTER.load(Ordering::Relaxed)
+}
+
+/// Primary configured host wave width (`32` on NVIDIA, `64` on AMD RDNA).
+pub(crate) fn host_target_wave() -> u32 {
+    HOST_TARGET_WAVE.load(Ordering::Relaxed)
+}
+
+/// Selects the primary shader translation wave width for the host GPU.
+/// Uses the adapter's native `max` wave width (`32` on NVIDIA, `64` on AMD RDNA) so
+/// Xbox Wave64 compute shaders run at full native speed; set `FOXHUNT_AMD_WAVE32=1`
+/// only to force global Wave32 on dual-width adapters for debugging.
 pub(crate) fn select_shader_wave(min: u32, max: u32) -> u32 {
-    let force_wave64 = std::env::var_os("FOXHUNT_AMD_WAVE64").is_some_and(|v| v == "1");
-    if !force_wave64 && min == 32 && max > 32 {
+    let force_wave32 = std::env::var_os("FOXHUNT_AMD_WAVE32").is_some_and(|v| v == "1");
+    if force_wave32 && min == 32 && max > 32 {
         32
     } else if max > 0 {
         max
