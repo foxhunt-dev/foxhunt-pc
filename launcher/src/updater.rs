@@ -17,7 +17,7 @@ use std::process::Command;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Current shipped launcher/runtime release tag.
-pub const APP_VERSION: &str = "v0.26.7";
+pub const APP_VERSION: &str = "v0.26.8";
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/foxhunt-dev/foxhunt-pc/releases/latest";
@@ -69,18 +69,43 @@ pub fn is_tag_newer(latest: &str, current: &str) -> bool {
     false
 }
 
-/// Queries GitHub's public `releases/latest` endpoint (read-only, no auth required).
-pub fn check_latest_release(prefer_3090: bool) -> Result<ReleaseInfo, String> {
+/// Fetches raw UTF-8 JSON bytes from GitHub's public `releases/latest` endpoint
+/// using built-in Windows `curl.exe` first (avoids Windows PowerShell 5.1
+/// `ConvertTo-Json` OEM-encoding/control-character corruption on long release notes),
+/// falling back to UTF-8 PowerShell `Invoke-WebRequest` if `curl.exe` is unavailable.
+fn fetch_latest_release_json() -> Result<String, String> {
+    if let Ok(out) = Command::new("curl.exe")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "15",
+            "-H",
+            "User-Agent: YellowstoneLauncher",
+            "-H",
+            "Accept: application/vnd.github+json",
+            LATEST_RELEASE_API,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        && out.status.success()
+        && !out.stdout.is_empty()
+    {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+
+    // Fallback: PowerShell raw HTTP body (no ConvertTo-Json re-encoding) with explicit UTF-8 stdout.
     let ps = format!(
-        "$ProgressPreference='SilentlyContinue'; \
-         $r = Invoke-RestMethod -Uri '{LATEST_RELEASE_API}' -Headers @{{'User-Agent'='YellowstoneLauncher'}} -TimeoutSec 15; \
-         $r | ConvertTo-Json -Depth 5 -Compress"
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $ProgressPreference='SilentlyContinue'; \
+         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         $r = Invoke-WebRequest -Uri '{LATEST_RELEASE_API}' -Headers @{{'User-Agent'='YellowstoneLauncher';'Accept'='application/vnd.github+json'}} -TimeoutSec 15 -UseBasicParsing; \
+         [Console]::Out.Write($r.Content)"
     );
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Could not invoke PowerShell for update check: {e}"))?;
+        .map_err(|e| format!("Could not fetch update metadata: {e}"))?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -88,9 +113,15 @@ pub fn check_latest_release(prefer_3090: bool) -> Result<ReleaseInfo, String> {
         return Err(format!("Update check failed: {msg}"));
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout);
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Queries GitHub's public `releases/latest` endpoint (read-only, no auth required).
+pub fn check_latest_release(prefer_3090: bool) -> Result<ReleaseInfo, String> {
+    let raw = fetch_latest_release_json()?;
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
     let v: serde_json::Value =
-        serde_json::from_str(raw.trim()).map_err(|e| format!("Invalid GitHub API response: {e}"))?;
+        serde_json::from_str(trimmed).map_err(|e| format!("Invalid GitHub API response: {e}"))?;
 
     let tag = v["tag_name"]
         .as_str()
@@ -197,19 +228,45 @@ pub fn download_and_apply_update(
         "Downloading {} ({:.1} MB)...",
         release.asset_name, release.asset_size_mb
     ));
-    let dl_ps = format!(
-        "$ProgressPreference='SilentlyContinue'; \
-         Invoke-WebRequest -Uri '{}' -OutFile '{}' -Headers @{{'User-Agent'='YellowstoneLauncher'}} -UseBasicParsing; \
-         Add-Type -AssemblyName System.IO.Compression.FileSystem; \
-         [System.IO.Compression.ZipFile]::ExtractToDirectory('{}', '{}')",
-        release.asset_url.replace('\'', "''"),
-        zip_path.display().to_string().replace('\'', "''"),
-        zip_path.display().to_string().replace('\'', "''"),
-        stage_dir.display().to_string().replace('\'', "''"),
-    );
+    let curl_ok = Command::new("curl.exe")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "300",
+            "-H",
+            "User-Agent: YellowstoneLauncher",
+            "-o",
+            &zip_path.display().to_string(),
+            &release.asset_url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success() && zip_path.is_file());
+
+    let extract_ps = if curl_ok {
+        format!(
+            "$ProgressPreference='SilentlyContinue'; \
+             Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+             [System.IO.Compression.ZipFile]::ExtractToDirectory('{}', '{}')",
+            zip_path.display().to_string().replace('\'', "''"),
+            stage_dir.display().to_string().replace('\'', "''"),
+        )
+    } else {
+        format!(
+            "$ProgressPreference='SilentlyContinue'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             Invoke-WebRequest -Uri '{}' -OutFile '{}' -Headers @{{'User-Agent'='YellowstoneLauncher'}} -UseBasicParsing; \
+             Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+             [System.IO.Compression.ZipFile]::ExtractToDirectory('{}', '{}')",
+            release.asset_url.replace('\'', "''"),
+            zip_path.display().to_string().replace('\'', "''"),
+            zip_path.display().to_string().replace('\'', "''"),
+            stage_dir.display().to_string().replace('\'', "''"),
+        )
+    };
 
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &dl_ps])
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &extract_ps])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Download/extract failed to launch: {e}"))?;
