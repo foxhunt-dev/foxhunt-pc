@@ -94,7 +94,12 @@ pub fn decode_save_name(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse_foxhunt_manifest(bytes: &[u8]) -> Option<(String, Vec<String>)> {
+struct FoundContainer {
+    display_name: Option<String>,
+    blobs: Vec<(String, PathBuf)>,
+}
+
+fn parse_foxhunt_manifest(bytes: &[u8]) -> Option<(String, String, Vec<String>)> {
     let mut out = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -108,7 +113,9 @@ fn parse_foxhunt_manifest(bytes: &[u8]) -> Option<(String, Vec<String>)> {
         return None;
     }
     let blobs = out.split_off(2);
-    Some((out.remove(0), blobs))
+    let display = out.remove(1);
+    let cname = out.remove(0);
+    Some((cname, display, blobs))
 }
 
 fn version_number(name: &str) -> Option<u64> {
@@ -119,8 +126,37 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Checks if `dir` is a single Foxhunt/LARP versioned container (`v<N>/manifest` + `0..k`).
-fn read_foxhunt_container(dir: &Path) -> Option<(String, Vec<(String, PathBuf)>)> {
+fn read_foxhunt_version_dir(vdir: &Path) -> Option<(String, FoundContainer)> {
+    let bytes = std::fs::read(vdir.join("manifest")).ok()?;
+    let (cname, display, blob_names) = parse_foxhunt_manifest(&bytes)?;
+    let mut blobs = Vec::with_capacity(blob_names.len());
+    for (idx, bname) in blob_names.into_iter().enumerate() {
+        let p = vdir.join(idx.to_string());
+        if !p.is_file() {
+            return None;
+        }
+        blobs.push((bname, p));
+    }
+    if blobs.is_empty() {
+        return None;
+    }
+    Some((
+        cname,
+        FoundContainer {
+            display_name: (!display.is_empty()).then_some(display),
+            blobs,
+        },
+    ))
+}
+
+/// Checks if `dir` is a single Foxhunt/LARP versioned container (`v<N>/manifest` + `0..k`),
+/// or directly a `v<N>` folder containing `manifest` + `0..k`.
+fn read_foxhunt_container(dir: &Path) -> Option<(String, FoundContainer)> {
+    if dir.join("manifest").is_file()
+        && let Some(found) = read_foxhunt_version_dir(dir)
+    {
+        return Some(found);
+    }
     let mut versions: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -135,24 +171,8 @@ fn read_foxhunt_container(dir: &Path) -> Option<(String, Vec<(String, PathBuf)>)
         .collect();
     versions.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     for (_, vdir) in versions {
-        let Ok(bytes) = std::fs::read(vdir.join("manifest")) else {
-            continue;
-        };
-        let Some((cname, blob_names)) = parse_foxhunt_manifest(&bytes) else {
-            continue;
-        };
-        let mut blobs = Vec::with_capacity(blob_names.len());
-        let mut complete = true;
-        for (idx, bname) in blob_names.into_iter().enumerate() {
-            let p = vdir.join(idx.to_string());
-            if !p.is_file() {
-                complete = false;
-                break;
-            }
-            blobs.push((bname, p));
-        }
-        if complete && !blobs.is_empty() {
-            return Some((cname, blobs));
+        if let Some(found) = read_foxhunt_version_dir(&vdir) {
+            return Some(found);
         }
     }
     None
@@ -214,7 +234,7 @@ fn is_known_container_name(dir_name: &str) -> bool {
 }
 
 /// Checks if `dir` is a single plain XGameSave container (`<container>/Save%20Game%20Data` etc.).
-fn read_plain_container(dir: &Path) -> Option<(String, Vec<(String, PathBuf)>)> {
+fn read_plain_container(dir: &Path) -> Option<(String, FoundContainer)> {
     let raw_name = dir.file_name()?.to_string_lossy().into_owned();
     let cname = decode_save_name(&raw_name);
     let known_dir = is_known_container_name(&raw_name);
@@ -238,7 +258,10 @@ fn read_plain_container(dir: &Path) -> Option<(String, Vec<(String, PathBuf)>)> 
     if !known_dir && !blobs.iter().any(|(b, _)| is_plain_save_blob(b)) {
         return None;
     }
-    Some((cname, blobs))
+    let display_name = std::fs::read_to_string(dir.join(".display"))
+        .ok()
+        .filter(|s| !s.is_empty());
+    Some((cname, FoundContainer { display_name, blobs }))
 }
 
 /// Inspects a directory (walking up to `max_depth` levels) for Foxhunt/LARP or
@@ -247,18 +270,18 @@ fn collect_containers_recursive(
     dir: &Path,
     depth: usize,
     max_depth: usize,
-    found_manifest: &mut BTreeMap<String, Vec<(String, PathBuf)>>,
-    found_plain: &mut BTreeMap<String, Vec<(String, PathBuf)>>,
+    found_manifest: &mut BTreeMap<String, FoundContainer>,
+    found_plain: &mut BTreeMap<String, FoundContainer>,
 ) {
     if !dir.is_dir() {
         return;
     }
-    if let Some((cname, blobs)) = read_foxhunt_container(dir) {
-        found_manifest.entry(cname).or_insert(blobs);
+    if let Some((cname, found)) = read_foxhunt_container(dir) {
+        found_manifest.entry(cname).or_insert(found);
         return;
     }
-    if let Some((cname, blobs)) = read_plain_container(dir) {
-        found_plain.entry(cname).or_insert(blobs);
+    if let Some((cname, found)) = read_plain_container(dir) {
+        found_plain.entry(cname).or_insert(found);
         return;
     }
     if depth >= max_depth {
@@ -271,10 +294,28 @@ fn collect_containers_recursive(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        // Skip huge non-save directories when user points at an install root.
+        // Skip huge non-save directories when scanning AppData/install roots.
         if matches!(
             name.as_str(),
-            "shaders" | "pipelines" | "shader-replace" | "dlss" | "fsr" | "d3d12" | "mods" | "saves_backup" | "_update" | "target" | "build" | ".git"
+            "cache"
+                | "temp"
+                | "storage"
+                | "dstorage"
+                | "images"
+                | "cloudcache"
+                | "cloudpers"
+                | "shaders"
+                | "pipelines"
+                | "shader-replace"
+                | "dlss"
+                | "fsr"
+                | "d3d12"
+                | "mods"
+                | "saves_backup"
+                | "_update"
+                | "target"
+                | "build"
+                | ".git"
         ) {
             continue;
         }
@@ -283,11 +324,12 @@ fn collect_containers_recursive(
 }
 
 /// Inspects `path` (which can be an install root, `pc_storage`, `saves`, or a
-/// Foxhunt/LARP provider directory) and summarizes what can be imported.
+/// Foxhunt/LARP provider directory — including 6-level AppData trees like
+/// `%LOCALAPPDATA%\foxhunt\data\<title>\saves\<xuid>\<scid>\<container~hash>`).
 pub fn inspect_source(path: &Path) -> Option<DiscoveredSaveSource> {
     let mut found_manifest = BTreeMap::new();
     let mut found_plain = BTreeMap::new();
-    collect_containers_recursive(path, 0, 4, &mut found_manifest, &mut found_plain);
+    collect_containers_recursive(path, 0, 8, &mut found_manifest, &mut found_plain);
 
     let (format, map) = if !found_manifest.is_empty() {
         (SaveSourceFormat::FoxhuntManifest, found_manifest)
@@ -298,8 +340,8 @@ pub fn inspect_source(path: &Path) -> Option<DiscoveredSaveSource> {
     };
 
     let mut total_bytes = 0u64;
-    for blobs in map.values() {
-        for (_, p) in blobs {
+    for found in map.values() {
+        for (_, p) in &found.blobs {
             total_bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         }
     }
@@ -335,7 +377,9 @@ pub fn auto_detect_sources(runtime_dir: &Path) -> Vec<DiscoveredSaveSource> {
                 candidates.push(b.join("Saved Games").join("LARP"));
                 candidates.push(b.join("Documents").join("Rockstar Games"));
             } else {
+                candidates.push(b.join("foxhunt").join("data"));
                 candidates.push(b.join("foxhunt"));
+                candidates.push(b.join("Foxhunt").join("data"));
                 candidates.push(b.join("Foxhunt"));
                 candidates.push(b.join("LARP"));
                 candidates.push(b.join("LarpCity"));
@@ -444,7 +488,7 @@ pub fn migrate_from_folder(source_dir: &Path, runtime_dir: &Path) -> Result<Migr
 
     let mut found_manifest = BTreeMap::new();
     let mut found_plain = BTreeMap::new();
-    collect_containers_recursive(source_dir, 0, 4, &mut found_manifest, &mut found_plain);
+    collect_containers_recursive(source_dir, 0, 8, &mut found_manifest, &mut found_plain);
 
     let (format, map) = if !found_manifest.is_empty() {
         (SaveSourceFormat::FoxhuntManifest, found_manifest)
@@ -479,11 +523,14 @@ pub fn migrate_from_folder(source_dir: &Path, runtime_dir: &Path) -> Result<Migr
     let mut blobs_imported = 0usize;
     let mut bytes_copied = 0u64;
 
-    for (cname, blobs) in map {
+    for (cname, found) in map {
         let cdir = saves_dst.join(encode_save_name(&cname));
         std::fs::create_dir_all(&cdir)
             .map_err(|e| format!("Failed to create container dir {}: {e}", cdir.display()))?;
-        for (bname, src_file) in blobs {
+        if let Some(disp) = found.display_name {
+            let _ = std::fs::write(cdir.join(".display"), disp.as_bytes());
+        }
+        for (bname, src_file) in found.blobs {
             let dst_file = cdir.join(encode_save_name(&bname));
             let n = std::fs::copy(&src_file, &dst_file).map_err(|e| {
                 format!("Failed to copy {} -> {}: {e}", src_file.display(), dst_file.display())
@@ -560,6 +607,38 @@ mod tests {
         assert_eq!(rep3.blobs_imported, 1);
         assert!(!dst_rt.join("pc_storage").join("saves").join("Player").join("meta.json").exists());
         assert!(!dst_rt.join("pc_storage").join("saves").join("Player").join("0").exists());
+
+        // Verify exact 6-level real Foxhunt AppData layout:
+        // foxhunt/data/<title>/saves/<xuid>/<scid>/<container~hash>/v1/manifest
+        let deep_root = root.join("foxhunt_appdata");
+        let deep_c = deep_root
+            .join("data")
+            .join("7952987A")
+            .join("saves")
+            .join("0009000000000001")
+            .join("00000000-0000-0000-0000-00007952987a")
+            .join("SARC0015~deadbeefcafebabe")
+            .join("v2");
+        std::fs::create_dir_all(&deep_c).unwrap();
+        std::fs::create_dir_all(deep_root.join("cache").join("shaders")).unwrap();
+        let mut man2 = Vec::new();
+        for s in ["SARC0015", "(Autosave) Pipework", "Save Game Header", "Save Game Data"] {
+            man2.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            man2.extend_from_slice(s.as_bytes());
+        }
+        std::fs::write(deep_c.join("manifest"), &man2).unwrap();
+        std::fs::write(deep_c.join("0"), b"HDR296").unwrap();
+        std::fs::write(deep_c.join("1"), b"ASAV_DEEP").unwrap();
+
+        let inspected = inspect_source(&deep_root).expect("depth-6 Foxhunt AppData layout must be detected");
+        assert_eq!(inspected.format, SaveSourceFormat::FoxhuntManifest);
+        assert_eq!(inspected.containers, vec!["SARC0015".to_owned()]);
+        let rep4 = migrate_from_folder(&deep_root, &dst_rt).unwrap();
+        assert_eq!(rep4.containers_imported, 1);
+        assert_eq!(rep4.blobs_imported, 2);
+        let deep_out = dst_rt.join("pc_storage").join("saves").join("SARC0015");
+        assert_eq!(std::fs::read_to_string(deep_out.join(".display")).unwrap(), "(Autosave) Pipework");
+        assert_eq!(std::fs::read(deep_out.join("Save%20Game%20Data")).unwrap(), b"ASAV_DEEP");
 
         let _ = std::fs::remove_dir_all(&root);
     }

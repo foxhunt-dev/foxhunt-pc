@@ -192,11 +192,32 @@ struct PcTaskPort {
     }
 };
 
+struct PcTaskMonitor {
+    uint64_t          token = 0;
+    void*             ctx   = nullptr;
+    PcMonitorCallback cb    = nullptr;
+};
+
 struct PcTaskQueue {
     std::atomic<uint32_t>       refs{1};
     std::shared_ptr<PcTaskPort> work;
     std::shared_ptr<PcTaskPort> completion;
     std::atomic<bool>           terminated{false};
+    std::mutex                  mon_mtx;
+    std::vector<PcTaskMonitor>  monitors;
+
+    void deliver(uint32_t port, PcTaskItem item) {
+        auto& p = (port == 0u) ? work : completion;
+        if (p) p->submit(item);
+        std::vector<PcTaskMonitor> snap;
+        {
+            std::lock_guard<std::mutex> lk(mon_mtx);
+            snap = monitors;
+        }
+        for (const auto& m : snap) {
+            if (m.cb) m.cb(m.ctx, this, port);
+        }
+    }
 };
 
 std::mutex   g_proc_queue_mtx;
@@ -285,7 +306,7 @@ void pc_async_complete_impl(PcAsyncBlock* b, HRESULT hr, size_t result_size) {
 
     if (b->callback) {
         PcTaskQueue* q = resolve_queue(b->queue);
-        q->completion->submit(PcTaskItem{b, &async_completion_trampoline});
+        q->deliver(1u, PcTaskItem{b, &async_completion_trampoline});
     }
 }
 
@@ -319,6 +340,7 @@ HRESULT pc_async_get_result_impl(
     if (!st) {
         HRESULT hr = S_OK;
         std::memcpy(&hr, b->internal, sizeof(hr));
+        if (SUCCEEDED(hr) && used) *used = 0;
         return hr;
     }
     {
@@ -336,7 +358,7 @@ HRESULT pc_async_get_result_impl(
             return st->provider(2u /*GetResult*/, &d);
         }
     }
-    return S_OK;
+    return st->status;
 }
 
 HRESULT __stdcall xasync_get_status(const PlatObject*, PcAsyncBlock* b, uint8_t wait) {
@@ -361,8 +383,26 @@ HRESULT __stdcall xasync_get_status(const PlatObject*, PcAsyncBlock* b, uint8_t 
 
 HRESULT __stdcall xasync_get_result_size(const PlatObject*, PcAsyncBlock* b, size_t* out) {
     if (!b || !out) return E_INVALIDARG;
-    std::memcpy(out, b->internal + 8, sizeof(size_t));
-    return S_OK;
+    HRESULT hr = kHrPending;
+    size_t sz = 0;
+    std::shared_ptr<PcAsyncState> st;
+    {
+        std::lock_guard<std::mutex> lk(g_async_mtx);
+        auto it = g_async_map.find(b);
+        if (it != g_async_map.end()) st = it->second;
+    }
+    if (st) {
+        std::lock_guard<std::mutex> lk(st->mtx);
+        hr = st->completed ? st->status : kHrPending;
+        sz = st->result_size;
+    } else {
+        std::memcpy(&hr, b->internal, sizeof(hr));
+        std::memcpy(&sz, b->internal + 8, sizeof(size_t));
+    }
+    if (SUCCEEDED(hr)) {
+        *out = sz;
+    }
+    return hr;
 }
 
 void __stdcall xasync_cancel(const PlatObject*, PcAsyncBlock* b) {
@@ -373,7 +413,7 @@ using PcAsyncWorkFn = HRESULT(__stdcall*)(PcAsyncBlock*);
 HRESULT __stdcall xasync_run_provider(uint32_t op, const PcAsyncProviderData* d) {
     if (op == 0u) {
         PcTaskQueue* q = resolve_queue(d->async->queue);
-        q->work->submit(PcTaskItem{d->async, &async_work_trampoline});
+        q->deliver(0u, PcTaskItem{d->async, &async_work_trampoline});
         return S_OK;
     }
     if (op == 1u) {
@@ -395,12 +435,14 @@ HRESULT __stdcall xasync_schedule(const PlatObject*, PcAsyncBlock* b, uint32_t d
     if (!b) return E_INVALIDARG;
     PcTaskQueue* q = resolve_queue(b->queue);
     if (delay_ms > 0) {
+        q->refs.fetch_add(1, std::memory_order_relaxed);
         std::thread([q, b, delay_ms]() {
             Sleep(delay_ms);
-            q->work->submit(PcTaskItem{b, &async_work_trampoline});
+            q->deliver(0u, PcTaskItem{b, &async_work_trampoline});
+            if (q->refs.fetch_sub(1, std::memory_order_acq_rel) == 1u) delete q;
         }).detach();
     } else {
-        q->work->submit(PcTaskItem{b, &async_work_trampoline});
+        q->deliver(0u, PcTaskItem{b, &async_work_trampoline});
     }
     return S_OK;
 }
@@ -462,14 +504,15 @@ HRESULT __stdcall xtq_submit_delayed(
     const PlatObject*, PcTaskQueue* q, uint32_t port, uint32_t delay_ms, void* ctx, PcTaskCallback cb) {
     if (!cb) return E_INVALIDARG;
     PcTaskQueue* rq = resolve_queue(q);
-    auto& p = (port == 0u) ? rq->work : rq->completion;
     if (delay_ms > 0) {
-        std::thread([p, delay_ms, ctx, cb]() {
+        rq->refs.fetch_add(1, std::memory_order_relaxed);
+        std::thread([rq, port, delay_ms, ctx, cb]() {
             Sleep(delay_ms);
-            p->submit(PcTaskItem{ctx, cb});
+            rq->deliver(port, PcTaskItem{ctx, cb});
+            if (rq->refs.fetch_sub(1, std::memory_order_acq_rel) == 1u) delete rq;
         }).detach();
     } else {
-        p->submit(PcTaskItem{ctx, cb});
+        rq->deliver(port, PcTaskItem{ctx, cb});
     }
     return S_OK;
 }
@@ -484,12 +527,28 @@ HRESULT __stdcall xtq_terminate(const PlatObject*, PcTaskQueue* q, uint8_t /*wai
     return S_OK;
 }
 
-HRESULT __stdcall xtq_reg_monitor(const PlatObject*, PcTaskQueue*, void*, PcMonitorCallback, uint64_t* tok) {
-    if (tok) *tok = next_token();
+HRESULT __stdcall xtq_reg_monitor(const PlatObject*, PcTaskQueue* q, void* ctx, PcMonitorCallback cb, uint64_t* tok) {
+    if (!cb || !tok) return E_INVALIDARG;
+    PcTaskQueue* rq = resolve_queue(q);
+    const uint64_t t = next_token();
+    {
+        std::lock_guard<std::mutex> lk(rq->mon_mtx);
+        rq->monitors.push_back(PcTaskMonitor{t, ctx, cb});
+    }
+    *tok = t;
     return S_OK;
 }
 
-void __stdcall xtq_unreg_monitor(const PlatObject*, PcTaskQueue*, uint64_t) {}
+void __stdcall xtq_unreg_monitor(const PlatObject*, PcTaskQueue* q, uint64_t tok) {
+    PcTaskQueue* rq = resolve_queue(q);
+    std::lock_guard<std::mutex> lk(rq->mon_mtx);
+    for (auto it = rq->monitors.begin(); it != rq->monitors.end(); ++it) {
+        if (it->token == tok) {
+            rq->monitors.erase(it);
+            break;
+        }
+    }
+}
 
 bool __stdcall xtq_get_process_queue(const PlatObject*, PcTaskQueue** out) {
     if (!out) return false;
@@ -3076,6 +3135,7 @@ const PlatObject kSpeechObj{kSpeechVtable, "speech"};
 // ===========================================================================
 constexpr GUID kGuidSaveProv    = {0x704c3f58, 0xe629, 0x4cc2, {0xb1, 0x97, 0x30, 0x51, 0x1b, 0x99, 0x6f, 0xe2}};
 constexpr GUID kGuidSaveIid2026 = {0x1bfff3af, 0xf14a, 0x40a3, {0x8e, 0x35, 0x9a, 0xda, 0x90, 0x65, 0x93, 0xf9}};
+constexpr HRESULT kHrSaveNoAccess    = static_cast<HRESULT>(0x80830002u);
 constexpr HRESULT kHrSaveBufTooSmall = static_cast<HRESULT>(0x80830007u);
 constexpr HRESULT kHrSaveBlobMissing = static_cast<HRESULT>(0x80830008u);
 
@@ -3089,6 +3149,8 @@ struct PcSaveContainer {
 struct PcSaveUpdate {
     std::string  name;
     std::wstring dir;
+    bool         has_display = false;
+    std::string  display;
     std::vector<std::pair<std::string, std::vector<uint8_t>>> writes;
     std::vector<std::string> deletes;
 };
@@ -3112,6 +3174,7 @@ struct PcSaveContainerInfo {
 static std::mutex g_save_mtx;
 static std::unordered_map<std::string, std::unordered_map<std::string, std::vector<uint8_t>>> g_save_store;
 static std::unordered_map<std::string, int64_t> g_save_mtime;
+static std::unordered_map<std::string, std::string> g_save_display;
 static bool g_save_disk_loaded = false;
 
 static int64_t file_mtime_unix(const std::filesystem::path& p) {
@@ -3182,13 +3245,25 @@ static void save_load_disk_locked(const std::wstring& root) {
     if (!std::filesystem::exists(root_p, ec)) return;
     for (const auto& c_ent : std::filesystem::directory_iterator(root_p, ec)) {
         if (!c_ent.is_directory(ec)) continue;
-        const std::string cname = save_decode_name(c_ent.path().filename().wstring());
+        const std::wstring dir_w = c_ent.path().filename().wstring();
+        if (dir_w.empty() || dir_w[0] == L'.') continue;
+        const std::string cname = save_decode_name(dir_w);
         const std::string ckey = save_key(cname);
-        auto& blobs = g_save_store[ckey];
+        std::unordered_map<std::string, std::vector<uint8_t>> loaded_blobs;
+        std::string display_name;
         int64_t newest = 0;
         for (const auto& b_ent : std::filesystem::directory_iterator(c_ent.path(), ec)) {
             if (!b_ent.is_regular_file(ec)) continue;
             const std::wstring fname = b_ent.path().filename().wstring();
+            if (fname.empty()) continue;
+            if (fname == L".display") {
+                std::ifstream difs(b_ent.path(), std::ios::binary);
+                if (difs) {
+                    display_name.assign((std::istreambuf_iterator<char>(difs)), std::istreambuf_iterator<char>());
+                }
+                continue;
+            }
+            if (fname[0] == L'.') continue;
             if (fname.size() >= 4 && fname.compare(fname.size() - 4, 4, L".tmp") == 0) continue;
             const std::string bname = save_decode_name(fname);
             std::ifstream ifs(b_ent.path(), std::ios::binary | std::ios::ate);
@@ -3202,9 +3277,15 @@ static void save_load_disk_locked(const std::wstring& root) {
             }
             const int64_t mt = file_mtime_unix(b_ent.path());
             if (mt > newest) newest = mt;
-            blobs[bname] = std::move(bytes);
+            loaded_blobs[bname] = std::move(bytes);
         }
+        // Never expose empty/broken container folders to XGameSaveEnumerateContainerInfo.
+        if (loaded_blobs.empty()) continue;
+        g_save_store[ckey] = std::move(loaded_blobs);
         g_save_mtime[ckey] = newest > 0 ? newest : 1700000000LL;
+        if (!display_name.empty()) {
+            g_save_display[ckey] = std::move(display_name);
+        }
     }
     if (!g_save_store.empty()) {
         std::string summary;
@@ -3218,21 +3299,65 @@ static void save_load_disk_locked(const std::wstring& root) {
     }
 }
 
-static void save_write_blob_disk(const std::wstring& root, const std::string& cname, const std::string& bname, const std::vector<uint8_t>& data) {
+static bool save_write_file_atomic(const std::filesystem::path& dst, const uint8_t* data, size_t len) {
     std::error_code ec;
-    const std::filesystem::path cdir = std::filesystem::path(root) / save_encode_name(cname);
-    std::filesystem::create_directories(cdir, ec);
-    const std::filesystem::path dst = cdir / save_encode_name(bname);
+    std::filesystem::create_directories(dst.parent_path(), ec);
     const std::filesystem::path tmp = dst.wstring() + L".tmp";
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) return;
-        if (!data.empty()) {
-            ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        if (!ofs) {
+            const DWORD err = GetLastError();
+            plat_logf("[SAVE] WRITE FAILED (open tmp err=%lu): %s%s",
+                      static_cast<unsigned long>(err), dst.string().c_str(),
+                      err == ERROR_ACCESS_DENIED ? " (if running from Desktop/Documents, move outside Windows Controlled Folder Access)" : "");
+            return false;
+        }
+        if (data && len > 0) {
+            ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
         }
         ofs.flush();
+        if (!ofs.good()) {
+            plat_logf("[SAVE] WRITE FAILED (flush): %s", dst.string().c_str());
+            return false;
+        }
     }
-    MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED) {
+            Sleep(10);
+            continue;
+        }
+        break;
+    }
+    // Fallback: direct overwrite in place if AV briefly holds the rename target.
+    const DWORD rename_err = GetLastError();
+    std::ofstream direct(dst, std::ios::binary | std::ios::trunc);
+    if (direct) {
+        if (data && len > 0) {
+            direct.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
+        }
+        direct.flush();
+        if (direct.good()) {
+            std::filesystem::remove(tmp, ec);
+            return true;
+        }
+    }
+    plat_logf("[SAVE] WRITE FAILED (rename err=%lu, direct err=%lu): %s",
+              static_cast<unsigned long>(rename_err), static_cast<unsigned long>(GetLastError()), dst.string().c_str());
+    return false;
+}
+
+static bool save_write_blob_disk(const std::wstring& root, const std::string& cname, const std::string& bname, const std::vector<uint8_t>& data) {
+    const std::filesystem::path dst = std::filesystem::path(root) / save_encode_name(cname) / save_encode_name(bname);
+    return save_write_file_atomic(dst, data.data(), data.size());
+}
+
+static void save_write_display_disk(const std::wstring& root, const std::string& cname, const std::string& display) {
+    const std::filesystem::path dst = std::filesystem::path(root) / save_encode_name(cname) / L".display";
+    save_write_file_atomic(dst, reinterpret_cast<const uint8_t*>(display.data()), display.size());
 }
 
 static void save_delete_blob_disk(const std::wstring& root, const std::string& cname, const std::string& bname) {
@@ -3248,24 +3373,63 @@ static void save_delete_container_disk(const std::wstring& root, const std::stri
 }
 
 static std::wstring pc_storage_dir_w() {
-    const std::string& utf8 = pc_storage_dir();
-    if (utf8.empty()) return L"pc_storage\\";
-    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
-    if (n <= 1) return L"pc_storage\\";
-    std::wstring out(static_cast<size_t>(n - 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, out.data(), n);
-    return out;
+    static const std::wstring dir = []() -> std::wstring {
+        wchar_t env_buf[MAX_PATH] = {};
+        const DWORD env_len = GetEnvironmentVariableW(L"YS_STORAGE_DIR", env_buf, MAX_PATH);
+        if (env_len > 0 && env_len < MAX_PATH) {
+            std::wstring s(env_buf, env_len);
+            if (!s.empty() && s.back() != L'\\' && s.back() != L'/') {
+                s.push_back(L'\\');
+            }
+            std::error_code ec;
+            std::filesystem::create_directories(std::filesystem::path(s), ec);
+            return s;
+        }
+        wchar_t mod_path[MAX_PATH] = {};
+        HMODULE self_mod = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&pc_storage_dir_w),
+                &self_mod) && self_mod) {
+            GetModuleFileNameW(self_mod, mod_path, MAX_PATH);
+        } else {
+            GetModuleFileNameW(nullptr, mod_path, MAX_PATH);
+        }
+        std::wstring s(mod_path);
+        const size_t slash = s.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            s.resize(slash + 1);
+        } else {
+            s.clear();
+        }
+        s += L"pc_storage\\";
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(s), ec);
+        return s;
+    }();
+    return dir;
 }
 
 static std::wstring pc_saves_dir_w() {
     std::wstring root = pc_storage_dir_w();
-    if (!root.empty() && root.back() != L'\\') root.push_back(L'\\');
-    CreateDirectoryW(root.c_str(), nullptr);
+    if (!root.empty() && root.back() != L'\\' && root.back() != L'/') root.push_back(L'\\');
     root += L"saves";
-    CreateDirectoryW(root.c_str(), nullptr);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(root), ec);
     return root;
 }
 
+HRESULT __stdcall save_init_sync(const PlatObject*, void*, const char*, bool, void** out) {
+    if (!out) return E_INVALIDARG;
+    const std::wstring saves = pc_saves_dir_w();
+    auto* p = new PcSaveProvider{saves};
+    {
+        std::lock_guard<std::mutex> lk(g_save_mtx);
+        save_load_disk_locked(p->root);
+    }
+    *out = p;
+    return S_OK;
+}
 HRESULT __stdcall save_init_provider_cb(uint32_t op, const PcAsyncProviderData* d) {
     if (op == 0u) {
         pc_async_complete_impl(d->async, S_OK, sizeof(void*));
@@ -3290,10 +3454,27 @@ void __stdcall save_close_provider(const PlatObject*, void* p) {
     delete static_cast<PcSaveProvider*>(p);
 }
 
+static int64_t save_remaining_quota_bytes() {
+    constexpr int64_t kQuota = 256LL * 1024LL * 1024LL;
+    int64_t used = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_save_mtx);
+        for (const auto& [_, blobs] : g_save_store) {
+            for (const auto& [__, data] : blobs) used += static_cast<int64_t>(data.size());
+        }
+    }
+    return used < kQuota ? (kQuota - used) : 0LL;
+}
+
+HRESULT __stdcall save_quota_sync(const PlatObject*, void*, int64_t* out) {
+    if (!out) return E_INVALIDARG;
+    *out = save_remaining_quota_bytes();
+    return S_OK;
+}
 HRESULT __stdcall save_quota_cb(uint32_t op, const PcAsyncProviderData* d) {
     if (op == 0u) pc_async_complete_impl(d->async, S_OK, sizeof(int64_t));
     else if (op == 2u && d->buffer && d->buffer_size >= sizeof(int64_t)) {
-        const int64_t q = 256LL * 1024LL * 1024LL;
+        const int64_t q = save_remaining_quota_bytes();
         std::memcpy(d->buffer, &q, sizeof(q));
     }
     return S_OK;
@@ -3306,20 +3487,34 @@ HRESULT __stdcall save_quota_result(const PlatObject*, PcAsyncBlock* blk, int64_
 }
 
 HRESULT __stdcall save_noop_async_cb(uint32_t op, const PcAsyncProviderData* d) {
-    if (op == 0u) pc_async_complete_impl(d->async, S_OK, 0u);
+    if (op == 0u) {
+        const HRESULT hr = static_cast<HRESULT>(reinterpret_cast<intptr_t>(d->context));
+        pc_async_complete_impl(d->async, hr, 0u);
+    }
+    return S_OK;
+}
+static void save_delete_container_impl(void* prov, const char* name) {
+    if (!name) return;
+    std::wstring root = pc_saves_dir_w();
+    if (prov) root = static_cast<const PcSaveProvider*>(prov)->root;
+    {
+        std::lock_guard<std::mutex> lk(g_save_mtx);
+        const std::string k = save_key(name);
+        g_save_store.erase(k);
+        g_save_mtime.erase(k);
+        g_save_display.erase(k);
+    }
+    save_delete_container_disk(root, name);
+    plat_logf("[SAVE] Deleted container '%s'", name);
+}
+HRESULT __stdcall save_delete_sync(const PlatObject*, void* prov, const char* name) {
+    if (!name) return E_INVALIDARG;
+    save_delete_container_impl(prov, name);
     return S_OK;
 }
 HRESULT __stdcall save_delete_async(const PlatObject*, void* prov, const char* name, PcAsyncBlock* blk) {
-    if (name) {
-        std::wstring root = pc_saves_dir_w();
-        if (prov) root = static_cast<const PcSaveProvider*>(prov)->root;
-        {
-            std::lock_guard<std::mutex> lk(g_save_mtx);
-            g_save_store.erase(save_key(name));
-        }
-        save_delete_container_disk(root, name);
-    }
-    return pc_async_begin_impl(blk, nullptr, &save_noop_async_cb, nullptr, &save_noop_async_cb);
+    save_delete_container_impl(prov, name);
+    return pc_async_begin_impl(blk, reinterpret_cast<void*>(static_cast<intptr_t>(S_OK)), &save_noop_async_cb, nullptr, &save_noop_async_cb);
 }
 HRESULT __stdcall save_delete_result(const PlatObject*, PcAsyncBlock* blk) {
     return pc_async_get_result_impl(blk, &save_noop_async_cb, 0u, nullptr, nullptr);
@@ -3334,44 +3529,55 @@ HRESULT __stdcall save_container_info(const PlatObject*, void*, const char* name
     uint32_t blob_count = 0;
     uint64_t total = 0;
     int64_t mtime = 1700000000LL;
+    std::string display;
     {
         std::lock_guard<std::mutex> lk(g_save_mtx);
         const std::string k = save_key(name);
         auto it = g_save_store.find(k);
-        if (it != g_save_store.end()) {
+        if (it != g_save_store.end() && !it->second.empty()) {
             found = true;
             blob_count = static_cast<uint32_t>(it->second.size());
             for (const auto& [_, data] : it->second) total += data.size();
             auto mit = g_save_mtime.find(k);
             if (mit != g_save_mtime.end()) mtime = mit->second;
+            auto dit = g_save_display.find(k);
+            if (dit != g_save_display.end()) display = dit->second;
         }
     }
     if (found) {
-        PcSaveContainerInfo info{name, name, blob_count, total, mtime, false};
+        PcSaveContainerInfo info{name, display.empty() ? name : display.c_str(), blob_count, total, mtime, false};
         cb(&info, ctx);
     }
     return S_OK;
 }
-HRESULT __stdcall save_enum_containers(const PlatObject*, void*, void* ctx, SaveContainerCb cb) {
+HRESULT __stdcall save_enum_containers_by_prefix(const PlatObject*, void*, const char* prefix, void* ctx, SaveContainerCb cb) {
     if (!cb) return E_INVALIDARG;
-    struct Snap { std::string name; uint32_t count; uint64_t total; int64_t mtime; };
+    const std::string pfx = prefix ? prefix : "";
+    struct Snap { std::string name; std::string display; uint32_t count; uint64_t total; int64_t mtime; };
     std::vector<Snap> snaps;
     {
         std::lock_guard<std::mutex> lk(g_save_mtx);
         snaps.reserve(g_save_store.size());
         for (const auto& [cname, blobs] : g_save_store) {
+            if (blobs.empty()) continue;
+            if (!pfx.empty() && cname.rfind(pfx, 0) != 0) continue;
             uint64_t total = 0;
             for (const auto& [_, data] : blobs) total += data.size();
             auto mit = g_save_mtime.find(cname);
             const int64_t mt = (mit != g_save_mtime.end()) ? mit->second : 1700000000LL;
-            snaps.push_back(Snap{cname, static_cast<uint32_t>(blobs.size()), total, mt});
+            auto dit = g_save_display.find(cname);
+            const std::string disp = (dit != g_save_display.end()) ? dit->second : std::string();
+            snaps.push_back(Snap{cname, disp, static_cast<uint32_t>(blobs.size()), total, mt});
         }
     }
     for (const auto& s : snaps) {
-        PcSaveContainerInfo info{s.name.c_str(), s.name.c_str(), s.count, s.total, s.mtime, false};
+        PcSaveContainerInfo info{s.name.c_str(), s.display.empty() ? s.name.c_str() : s.display.c_str(), s.count, s.total, s.mtime, false};
         if (!cb(&info, ctx)) break;
     }
     return S_OK;
+}
+HRESULT __stdcall save_enum_containers(const PlatObject* self, void* prov, void* ctx, SaveContainerCb cb) {
+    return save_enum_containers_by_prefix(self, prov, nullptr, ctx, cb);
 }
 HRESULT __stdcall save_create_container(const PlatObject*, void* prov, const char* name, void** out) {
     if (!prov || !name || !out) return E_INVALIDARG;
@@ -3404,6 +3610,9 @@ HRESULT __stdcall save_enum_blobs(const PlatObject*, void* cptr, const char* pre
     }
     return S_OK;
 }
+HRESULT __stdcall save_enum_blobs_all(const PlatObject* self, void* cptr, void* ctx, SaveBlobCb cb) {
+    return save_enum_blobs(self, cptr, nullptr, ctx, cb);
+}
 
 static HRESULT save_pack_blobs(
     const std::vector<std::pair<std::string, std::vector<uint8_t>>>& found,
@@ -3433,7 +3642,7 @@ HRESULT __stdcall save_read_blobs(
     const uint32_t want = *count;
     std::lock_guard<std::mutex> lk(g_save_mtx);
     auto cit = g_save_store.find(save_key(c->name));
-    if (cit == g_save_store.end()) return kHrSaveBlobMissing;
+    if (cit == g_save_store.end() || cit->second.empty()) return kHrSaveBlobMissing;
     std::vector<std::pair<std::string, std::vector<uint8_t>>> found;
     if (!names || want == 0u) {
         for (const auto& kv : cit->second) found.push_back(kv);
@@ -3469,6 +3678,8 @@ HRESULT __stdcall save_read_async_cb(uint32_t op, const PcAsyncProviderData* d) 
                 if (SUCCEEDED(hr)) {
                     needed = it->second.found.size() * sizeof(PcSaveBlob);
                     for (const auto& [bn, bd] : it->second.found) needed += bn.size() + 1u + bd.size();
+                } else {
+                    g_save_reads.erase(it);
                 }
             }
         }
@@ -3504,7 +3715,7 @@ HRESULT __stdcall save_read_async(
     {
         std::lock_guard<std::mutex> lk(g_save_mtx);
         auto cit = g_save_store.find(save_key(c->name));
-        if (cit != g_save_store.end()) {
+        if (cit != g_save_store.end() && !cit->second.empty()) {
             bool ok = true;
             if (!names || want == 0u) {
                 for (const auto& kv : cit->second) ctx.found.push_back(kv);
@@ -3547,10 +3758,11 @@ HRESULT __stdcall save_read_result(const PlatObject*, PcAsyncBlock* blk, size_t 
     if (count) *count = SUCCEEDED(hr) ? out_cnt : 0u;
     return hr;
 }
-HRESULT __stdcall save_create_update(const PlatObject*, void* cptr, const char*, void** out) {
+HRESULT __stdcall save_create_update(const PlatObject*, void* cptr, const char* display_name, void** out) {
     if (!cptr || !out) return E_INVALIDARG;
     const auto* c = static_cast<const PcSaveContainer*>(cptr);
-    *out = new PcSaveUpdate{c->name, c->dir, {}, {}};
+    auto* u = new PcSaveUpdate{c->name, c->dir, display_name != nullptr, display_name ? std::string(display_name) : std::string(), {}, {}};
+    *out = u;
     return S_OK;
 }
 void __stdcall save_close_update(const PlatObject*, void* u) {
@@ -3569,20 +3781,43 @@ HRESULT __stdcall save_delete_blob(const PlatObject*, void* uptr, const char* na
     static_cast<PcSaveUpdate*>(uptr)->deletes.emplace_back(name);
     return S_OK;
 }
-HRESULT __stdcall save_submit_async(const PlatObject*, void* uptr, PcAsyncBlock* blk) {
-    if (auto* u = static_cast<PcSaveUpdate*>(uptr)) {
-        {
-            std::lock_guard<std::mutex> lk(g_save_mtx);
-            const std::string k = save_key(u->name);
-            auto& cont = g_save_store[k];
-            for (const auto& d : u->deletes) cont.erase(d);
-            for (const auto& [bn, bd] : u->writes) cont[bn] = bd;
-            g_save_mtime[k] = static_cast<int64_t>(std::time(nullptr));
+static HRESULT save_commit_update_impl(PcSaveUpdate* u) {
+    if (!u) return E_INVALIDARG;
+    size_t total_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_save_mtx);
+        const std::string k = save_key(u->name);
+        auto& cont = g_save_store[k];
+        for (const auto& d : u->deletes) cont.erase(d);
+        for (const auto& [bn, bd] : u->writes) {
+            total_bytes += bd.size();
+            cont[bn] = bd;
         }
-        for (const auto& d : u->deletes) save_delete_blob_disk(u->dir, u->name, d);
-        for (const auto& [bn, bd] : u->writes) save_write_blob_disk(u->dir, u->name, bn, bd);
+        g_save_mtime[k] = static_cast<int64_t>(std::time(nullptr));
+        if (u->has_display) {
+            g_save_display[k] = u->display;
+        }
     }
-    return pc_async_begin_impl(blk, nullptr, &save_noop_async_cb, nullptr, &save_noop_async_cb);
+    bool all_ok = true;
+    for (const auto& d : u->deletes) save_delete_blob_disk(u->dir, u->name, d);
+    for (const auto& [bn, bd] : u->writes) {
+        if (!save_write_blob_disk(u->dir, u->name, bn, bd)) {
+            all_ok = false;
+        }
+    }
+    if (u->has_display && !u->display.empty()) {
+        save_write_display_disk(u->dir, u->name, u->display);
+    }
+    plat_logf("[SAVE] Submit container='%s' writes=%zu deletes=%zu bytes=%zu disk=%s",
+              u->name.c_str(), u->writes.size(), u->deletes.size(), total_bytes, all_ok ? "OK" : "FAILED");
+    return all_ok ? S_OK : kHrSaveNoAccess;
+}
+HRESULT __stdcall save_submit_sync(const PlatObject*, void* uptr) {
+    return save_commit_update_impl(static_cast<PcSaveUpdate*>(uptr));
+}
+HRESULT __stdcall save_submit_async(const PlatObject*, void* uptr, PcAsyncBlock* blk) {
+    const HRESULT hr = save_commit_update_impl(static_cast<PcSaveUpdate*>(uptr));
+    return pc_async_begin_impl(blk, reinterpret_cast<void*>(static_cast<intptr_t>(hr)), &save_noop_async_cb, nullptr, &save_noop_async_cb);
 }
 HRESULT __stdcall save_submit_result(const PlatObject*, PcAsyncBlock* blk) {
     return pc_async_get_result_impl(blk, &save_noop_async_cb, 0u, nullptr, nullptr);
@@ -3592,33 +3827,33 @@ const void* const kSaveVtable[30] = {
     reinterpret_cast<const void*>(&plat_missing<0>),
     reinterpret_cast<const void*>(&plat_addref_release),
     reinterpret_cast<const void*>(&plat_addref_release),
-    reinterpret_cast<const void*>(&plat_missing<3>),      // 0x18
-    reinterpret_cast<const void*>(&save_init_async),      // 0x20
-    reinterpret_cast<const void*>(&save_init_result),     // 0x28
-    reinterpret_cast<const void*>(&save_close_provider),  // 0x30
-    reinterpret_cast<const void*>(&plat_missing<7>),      // 0x38
-    reinterpret_cast<const void*>(&save_quota_async),     // 0x40
-    reinterpret_cast<const void*>(&save_quota_result),    // 0x48
-    reinterpret_cast<const void*>(&plat_missing<10>),     // 0x50
-    reinterpret_cast<const void*>(&save_delete_async),    // 0x58
-    reinterpret_cast<const void*>(&save_delete_result),   // 0x60
-    reinterpret_cast<const void*>(&save_container_info),  // 0x68
-    reinterpret_cast<const void*>(&save_enum_containers), // 0x70
-    reinterpret_cast<const void*>(&plat_missing<15>),     // 0x78
-    reinterpret_cast<const void*>(&save_create_container),// 0x80
-    reinterpret_cast<const void*>(&save_close_container), // 0x88
-    reinterpret_cast<const void*>(&plat_missing<18>),     // 0x90
-    reinterpret_cast<const void*>(&save_enum_blobs),      // 0x98
-    reinterpret_cast<const void*>(&save_read_blobs),      // 0xA0
-    reinterpret_cast<const void*>(&save_read_async),      // 0xA8
-    reinterpret_cast<const void*>(&save_read_result),     // 0xB0
-    reinterpret_cast<const void*>(&save_create_update),   // 0xB8
-    reinterpret_cast<const void*>(&save_close_update),    // 0xC0
-    reinterpret_cast<const void*>(&save_write_blob),      // 0xC8
-    reinterpret_cast<const void*>(&save_delete_blob),     // 0xD0
-    reinterpret_cast<const void*>(&plat_missing<27>),     // 0xD8
-    reinterpret_cast<const void*>(&save_submit_async),    // 0xE0
-    reinterpret_cast<const void*>(&save_submit_result),   // 0xE8
+    reinterpret_cast<const void*>(&save_init_sync),                // 0x18
+    reinterpret_cast<const void*>(&save_init_async),               // 0x20
+    reinterpret_cast<const void*>(&save_init_result),              // 0x28
+    reinterpret_cast<const void*>(&save_close_provider),           // 0x30
+    reinterpret_cast<const void*>(&save_quota_sync),               // 0x38
+    reinterpret_cast<const void*>(&save_quota_async),              // 0x40
+    reinterpret_cast<const void*>(&save_quota_result),             // 0x48
+    reinterpret_cast<const void*>(&save_delete_sync),              // 0x50
+    reinterpret_cast<const void*>(&save_delete_async),             // 0x58
+    reinterpret_cast<const void*>(&save_delete_result),            // 0x60
+    reinterpret_cast<const void*>(&save_container_info),           // 0x68
+    reinterpret_cast<const void*>(&save_enum_containers),          // 0x70
+    reinterpret_cast<const void*>(&save_enum_containers_by_prefix),// 0x78
+    reinterpret_cast<const void*>(&save_create_container),         // 0x80
+    reinterpret_cast<const void*>(&save_close_container),          // 0x88
+    reinterpret_cast<const void*>(&save_enum_blobs_all),           // 0x90
+    reinterpret_cast<const void*>(&save_enum_blobs),               // 0x98
+    reinterpret_cast<const void*>(&save_read_blobs),               // 0xA0
+    reinterpret_cast<const void*>(&save_read_async),               // 0xA8
+    reinterpret_cast<const void*>(&save_read_result),              // 0xB0
+    reinterpret_cast<const void*>(&save_create_update),            // 0xB8
+    reinterpret_cast<const void*>(&save_close_update),             // 0xC0
+    reinterpret_cast<const void*>(&save_write_blob),               // 0xC8
+    reinterpret_cast<const void*>(&save_delete_blob),              // 0xD0
+    reinterpret_cast<const void*>(&save_submit_sync),              // 0xD8
+    reinterpret_cast<const void*>(&save_submit_async),             // 0xE0
+    reinterpret_cast<const void*>(&save_submit_result),            // 0xE8
 };
 const PlatObject kSaveObj{kSaveVtable, "gamesave"};
 

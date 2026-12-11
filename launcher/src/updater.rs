@@ -17,7 +17,7 @@ use std::process::Command;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Current shipped launcher/runtime release tag.
-pub const APP_VERSION: &str = "v0.26.6";
+pub const APP_VERSION: &str = "v0.26.7";
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/foxhunt-dev/foxhunt-pc/releases/latest";
