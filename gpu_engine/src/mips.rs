@@ -1768,10 +1768,10 @@ impl Store {
         let going: u64 = self.going.iter().map(|g| g.2).sum();
 
         // Lean soft ceiling on kept historical mip textures (`FOXHUNT_KEPT_MAX_MB`;
-        // unset = auto `(target / 4).clamp(1536 MiB, 3072 MiB)` so 24-32 GiB GPUs
-        // stay VRAM-efficient (~8-12 GiB total) instead of hoarding 9+ GiB of old
-        // evicted mips, while keeping the active neighborhood's oscillating mips
-        // 100% cached; `0` = unlimited / pure DXGI budget).
+        // unset = auto `(target / 8).clamp(512 MiB, 1536 MiB)` so 16-32 GiB GPUs
+        // stay VRAM-efficient (~8-10 GiB total) instead of hoarding 3+ GiB of old
+        // evicted mips across fragmented D3D12MA blocks, while keeping the active
+        // neighborhood's oscillating mips 100% cached; `0` = unlimited / pure DXGI budget).
         static KEPT_MAX_OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         let override_bytes = *KEPT_MAX_OVERRIDE.get_or_init(|| {
             std::env::var("FOXHUNT_KEPT_MAX_MB")
@@ -1781,7 +1781,7 @@ impl Store {
         });
         let kept_cap = match override_bytes {
             Some(bytes) => bytes,
-            None => (f.target() / 4).clamp(1536u64 << 20, 3072u64 << 20),
+            None => (f.target() / 8).clamp(512u64 << 20, 1536u64 << 20),
         };
         static KEPT_CAP_LOGGED: std::sync::Once = std::sync::Once::new();
         KEPT_CAP_LOGGED.call_once(|| {
@@ -1801,14 +1801,14 @@ impl Store {
                 dropped_this_frame += 1;
             }
             // Gentle age-based idle reclaim: expire kept textures untouched for
-            // > 2 minutes down to a 512 MiB hot-working floor at <= 4/frame so
-            // long drives across the map never bloat VRAM unnecessarily.
-            const KEPT_IDLE_MS: u64 = 120_000;
-            const KEPT_IDLE_FLOOR: u64 = 512 << 20;
+            // > 60 seconds down to a 256 MiB hot-working floor at <= 16/frame so
+            // long drives across the map reclaim vacated D3D12MA blocks cleanly.
+            const KEPT_IDLE_MS: u64 = 60_000;
+            const KEPT_IDLE_FLOOR: u64 = 256 << 20;
             if self.kept_bytes > KEPT_IDLE_FLOOR && dropped_this_frame == 0 {
                 let now = crate::host::now_ms();
                 let mut expired = 0u32;
-                while self.kept_bytes > KEPT_IDLE_FLOOR && expired < 4 {
+                while self.kept_bytes > KEPT_IDLE_FLOOR && expired < 16 {
                     let is_stale = self
                         .kept
                         .first_key_value()

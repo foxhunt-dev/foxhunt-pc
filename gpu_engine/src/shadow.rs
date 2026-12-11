@@ -312,7 +312,17 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
-const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+const WINDOW_MAPPED_MOST: u64 = 2048 << 20;
+
+/// Budget-scaled ceiling for ReBAR `GPU_UPLOAD` mapped windows in local VRAM:
+/// 2.0 GiB on 16-32 GB cards, scaling down to 1.0 GiB on 8-12 GB cards so active
+/// draw/page-table windows always stay in fast local VRAM without runaway 4 GB spikes.
+fn window_mapped_most() -> u64 {
+    match crate::cardmem::figures() {
+        Some(f) => (f.budget / 6).clamp(1024u64 << 20, WINDOW_MAPPED_MOST),
+        None => WINDOW_MAPPED_MOST,
+    }
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -376,7 +386,8 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let cap = window_mapped_most();
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > cap {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }

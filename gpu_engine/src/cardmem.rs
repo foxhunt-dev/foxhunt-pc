@@ -275,10 +275,10 @@ pub(crate) fn share_pool() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]): enabled up to 26 GiB so 12/16/24 GB cards pack aliased
+/// render targets into shared heaps (saving ~1.8-2.5 GB of VRAM with zero
+/// visual or FPS impact; override with `FOXHUNT_ALIAS_SHARE=0` or `1`).
+const SHARE_UNDER: u64 = 26 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

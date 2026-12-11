@@ -444,7 +444,7 @@ impl LauncherConfig {
                 self.upscaler = UpscalerMode::Quality;
                 self.sharpness = 0.20;
                 self.fps_cap = 120;
-                self.vram_cap_mb = 14336;
+                self.vram_cap_mb = 12288;
                 self.vsync = false;
                 self.frame_gen = false;
                 self.fg_backend = FgBackend::Fsr;

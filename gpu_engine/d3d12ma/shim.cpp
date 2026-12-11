@@ -52,9 +52,10 @@ extern "C" HRESULT foxhunt_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ad
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-        // Large streamed textures and RT/DS targets use 64 MiB blocks; 4 KiB
-        // small-aligned textures (always <= 128 KiB) use 16 MiB blocks for 4x finer VRAM reclaim.
-        pool.BlockSize = (i == 2) ? (block / 4) : block;
+        // RT/DS targets use 64 MiB blocks; streamed non-target textures use 32 MiB blocks
+        // (2x finer VRAM reclamation and lower fragmentation slack during long drives);
+        // 4 KiB small-aligned textures (always <= 128 KiB) use 16 MiB blocks.
+        pool.BlockSize = (i == 2) ? (block / 4) : ((i == 0) ? (block / 2) : block);
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -105,7 +106,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
-    if (info->SizeInBytes > heaps->block) {
+    const UINT64 pool_block = on_small ? (heaps->block / 4) : (target ? heaps->block : (heaps->block / 2));
+    if (info->SizeInBytes > pool_block) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);

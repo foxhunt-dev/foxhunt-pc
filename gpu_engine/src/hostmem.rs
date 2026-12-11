@@ -368,30 +368,78 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
     Some([88, 48, 128].map(|at| unsafe { ((allocator + at) as *const u64).read_volatile() }))
 }
 
-/// How often the line is written.
+/// How often the full debug line is written, and how often the compact INFO
+/// VRAM summary is written.
 const EVERY: Duration = Duration::from_secs(30);
+const INFO_EVERY: Duration = Duration::from_secs(60);
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static INFO_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// Once a second (the frame line's): writes a compact INFO VRAM breakdown every
+/// [`INFO_EVERY`], the full DEBUG account every [`EVERY`], and immediately when
+/// the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let debug_on = tracing::enabled!(tracing::Level::DEBUG);
+    let info_on = tracing::enabled!(tracing::Level::INFO);
+    if !debug_on && !info_on {
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
-        return;
+    if info_on && (passed || now >= INFO_WRITTEN.load(Ordering::Relaxed) + INFO_EVERY.as_millis() as u64) {
+        INFO_WRITTEN.store(now, Ordering::Relaxed);
+        info_line(groups, passed);
     }
-    WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    if debug_on && (passed || now >= WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64) {
+        WRITTEN.store(now, Ordering::Relaxed);
+        line(groups, passed);
+    }
+}
+
+/// Compact one-line INFO VRAM breakdown emitted once a minute so normal
+/// `gpu_trace.log` captures exact per-pool VRAM usage without debug noise.
+fn info_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+    let mb = |b: u64| b >> 20;
+    let a = now();
+    let kept = crate::mips::kept_bytes();
+    let p = |pool: Pool| mb(a.pools[pool as usize][Place::Card as usize]);
+    let card = a.total(Place::Card);
+    let (used_mb, budget_mb, shared_mb, unpooled_mb) = match groups {
+        Some([own, shared]) => (
+            mb(own[1]),
+            mb(own[0]),
+            mb(shared[1]),
+            (own[1] as i64 - card as i64) / (1 << 20),
+        ),
+        None => (mb(card), 0, 0, 0),
+    };
+    tracing::info!(
+        "VRAM{}: used={} / budget={} MB (shared={} MB, driver/unpooled={} MB) | streamed={} (kept={}, heap_free={}), textures={}, alias_pool={}, copies={}, fed_heap={}, geom={}, rt={}, fg={}",
+        if passed { " [OVER BUDGET]" } else { "" },
+        used_mb,
+        budget_mb,
+        shared_mb,
+        unpooled_mb,
+        p(Pool::Streamed),
+        mb(kept),
+        mb(a.streamed_free),
+        p(Pool::Textures),
+        p(Pool::AliasPool),
+        p(Pool::Copies),
+        p(Pool::FedHeap),
+        p(Pool::Geometry),
+        p(Pool::RayTracing),
+        p(Pool::FrameGen),
+    );
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

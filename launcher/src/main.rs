@@ -228,6 +228,7 @@ pub struct YellowstoneApp {
     pub target_format: wgpu::TextureFormat,
     pub adapter_info: String,
     sharp_corners_applied: bool,
+    first_run_amd_preset_pending: bool,
     screenshot_path: Option<String>,
     screenshot_frame: u32,
 }
@@ -317,6 +318,7 @@ impl YellowstoneApp {
             target_format,
             adapter_info,
             sharp_corners_applied: false,
+            first_run_amd_preset_pending: !loaded_from_disk && wgpu_vendor == GpuVendor::Amd,
             screenshot_path,
             screenshot_frame: 0,
         };
@@ -786,6 +788,22 @@ impl eframe::App for YellowstoneApp {
             #[cfg(windows)]
             enforce_sharp_win32_window();
             self.sharp_corners_applied = true;
+        }
+        if self.first_run_amd_preset_pending {
+            let vram_opt = {
+                let g = self.gpu_info.lock().unwrap_or_else(|e| e.into_inner());
+                g.as_ref().map(|r| r.as_ref().ok().map(|info| info.vram_mb))
+            };
+            if let Some(maybe_vram) = vram_opt {
+                self.first_run_amd_preset_pending = false;
+                if let Some(vram_mb) = maybe_vram
+                    && vram_mb > 0
+                    && vram_mb <= 18_432
+                    && self.cfg.preset == GpuPreset::AmdRx7900
+                {
+                    self.cfg.apply_preset(GpuPreset::AmdRx7800);
+                }
+            }
         }
         handle_frameless_resize(ctx);
 
