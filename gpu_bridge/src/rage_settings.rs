@@ -10,7 +10,82 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use foxhunt_game::hooks::SettingsManager;
-use foxhunt_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Target, When};
+use foxhunt_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, Setting, Target, When};
+
+/// True for settings that MUST only apply on restart (`When::Start(_)` or `Page::Untested`
+/// in-block `When::Reset` fields such as `reflection_quality`, `global_illumination_quality`,
+/// `mirror_quality`, or `volumetrics_lighting_quality` whose mid-session console alias-pool
+/// teardown corrupts host GPU regions and crashes GTA VI's render workers).
+pub fn is_restart_only(def: &Setting) -> bool {
+    match def.when {
+        When::Start(_) => true,
+        When::Reset => def.page == Page::Untested && def.target.in_block(),
+        When::Now => false,
+    }
+}
+
+struct DebouncedResetState {
+    seq: u64,
+    pending: BTreeMap<String, Option<f64>>,
+    worker_running: bool,
+}
+
+static DEBOUNCED: Mutex<DebouncedResetState> = Mutex::new(DebouncedResetState {
+    seq: 0,
+    pending: BTreeMap::new(),
+    worker_running: false,
+});
+
+fn schedule_debounced_resets(entries: Vec<(String, Option<f64>)>) {
+    if entries.is_empty() {
+        return;
+    }
+    let spawn = {
+        let mut d = DEBOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in entries {
+            d.pending.insert(k, v);
+        }
+        d.seq = d.seq.wrapping_add(1);
+        if d.worker_running {
+            false
+        } else {
+            d.worker_running = true;
+            true
+        }
+    };
+    if !spawn {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("ys-settings-reset-debounce".into())
+        .spawn(|| {
+            loop {
+                let target_seq = {
+                    let d = DEBOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+                    d.seq
+                };
+                std::thread::sleep(std::time::Duration::from_millis(750));
+                let flushed = {
+                    let mut d = DEBOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.seq != target_seq {
+                        continue;
+                    }
+                    d.worker_running = false;
+                    std::mem::take(&mut d.pending)
+                };
+                if !flushed.is_empty() && is_live() {
+                    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(st) = guard.as_mut() {
+                        for (k, v) in flushed {
+                            st.pending.insert(k, v);
+                        }
+                        QUEUED.store(true, Ordering::Release);
+                    }
+                }
+                break;
+            }
+        });
+}
 
 static MGR_CFG: OnceLock<SettingsManager> = OnceLock::new();
 static HOOKED_LIVE: AtomicBool = AtomicBool::new(false);
@@ -256,10 +331,15 @@ pub fn snapshot_overrides() -> BTreeMap<String, f64> {
     st.overrides.clone()
 }
 
-/// Sets (or clears back to title default when `val` is `None`) a native RAGE settings block field
-/// and queues immediate live commit through `frame_settings_mgr_set`.
+/// Sets (or clears back to title default when `val` is `None`) a native RAGE settings block field.
+/// - `When::Now`: queues immediate live commit through `frame_settings_mgr_set`.
+/// - Safe `When::Reset`: debounces 750 ms so rapid `<` / `>` stepping triggers ONE clean reset.
+/// - Restart-only (`When::Start(_)` or `Page::Untested + When::Reset`): persists to overrides/JSON
+///   only (never triggers a mid-session render-pool crash).
 pub fn set_override(key: &str, val: Option<f64>) -> (bool, bool) {
-    let is_reset = find_def(key).is_some_and(|d| matches!(d.when, When::Reset));
+    let def = find_def(key);
+    let restart_only = def.is_some_and(is_restart_only);
+    let is_reset = def.is_some_and(|d| matches!(d.when, When::Reset));
     {
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let st = guard.get_or_insert_with(EngineState::new);
@@ -272,19 +352,35 @@ pub fn set_override(key: &str, val: Option<f64>) -> (bool, bool) {
                 st.overrides.remove(key);
             }
         }
-        st.pending.insert(key.to_owned(), val);
+        if !restart_only && !is_reset {
+            st.pending.insert(key.to_owned(), val);
+        }
     }
-    if is_live() {
-        QUEUED.store(true, Ordering::Release);
-        (true, is_reset)
+    if restart_only {
+        crate::log_msg(&format!(
+            "[SETTINGS] Saved restart-only setting {}={:?} (applies on next start / Save & Restart)",
+            key, val
+        ));
+        return (false, true);
+    }
+    if !is_live() {
+        return (false, is_reset);
+    }
+    if is_reset {
+        schedule_debounced_resets(vec![(key.to_owned(), val)]);
+        (true, true)
     } else {
-        (false, is_reset)
+        QUEUED.store(true, Ordering::Release);
+        (true, false)
     }
 }
 
 /// Atomically applies a batch of native RAGE `0x6F8` overrides (or `None` to
-/// restore title default) in a single `frame_settings_mgr_set` commit.
+/// restore title default), queueing live-safe `When::Now` fields immediately,
+/// debouncing safe `When::Reset` fields, and saving restart-only fields for next start.
 pub fn set_overrides_batch(entries: &[(&str, Option<f64>)]) -> bool {
+    let mut queued_now = false;
+    let mut deferred_resets = Vec::new();
     {
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let st = guard.get_or_insert_with(EngineState::new);
@@ -298,11 +394,25 @@ pub fn set_overrides_batch(entries: &[(&str, Option<f64>)]) -> bool {
                     st.overrides.remove(key);
                 }
             }
-            st.pending.insert(key.to_owned(), val);
+            let def = find_def(key);
+            if def.is_some_and(is_restart_only) {
+                continue;
+            }
+            if def.is_some_and(|d| matches!(d.when, When::Reset)) {
+                deferred_resets.push((key.to_owned(), val));
+            } else {
+                st.pending.insert(key.to_owned(), val);
+                queued_now = true;
+            }
         }
     }
     if is_live() {
-        QUEUED.store(true, Ordering::Release);
+        if queued_now {
+            QUEUED.store(true, Ordering::Release);
+        }
+        if !deferred_resets.is_empty() {
+            schedule_debounced_resets(deferred_resets);
+        }
         true
     } else {
         false

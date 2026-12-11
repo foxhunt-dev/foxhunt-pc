@@ -74,7 +74,13 @@ fn setting_meta() -> &'static [CachedSettingMeta] {
                         (cl, c.value)
                     })
                     .collect();
-                let live_capable = u8::from(matches!(s.when, foxhunt_game::settings::When::Now));
+                let live_capable = if crate::rage_settings::is_restart_only(s) {
+                    0u8
+                } else if matches!(s.when, foxhunt_game::settings::When::Now) {
+                    1u8
+                } else {
+                    2u8
+                };
                 CachedSettingMeta {
                     key,
                     label,

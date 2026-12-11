@@ -548,10 +548,10 @@ pub unsafe extern "C" fn yellowstone_mod_init(api_ptr: *const YellowstoneModApi)
                     key: CString::new(wanted_key).unwrap(),
                     values,
                 }));
-                let row_desc = if desc.live_capable != 0 {
-                    "Native RAGE engine graphics parameter (commits live immediately)."
-                } else {
-                    "Native RAGE engine graphics parameter (triggers a clean in-engine frame reset)."
+                let row_desc = match desc.live_capable {
+                    1 => "Native RAGE engine graphics parameter. Applies live immediately.",
+                    2 => "Native RAGE engine graphics parameter. Applies live shortly after you stop stepping (brief frame reset).",
+                    _ => "Native RAGE engine graphics parameter. Saved for next restart (use Save Game & Restart at the bottom to apply safely).",
                 };
                 host.register_row(
                     cat_adv,
